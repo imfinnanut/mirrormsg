@@ -1,0 +1,74 @@
+name: MirrorMsg 1.2.1 pairing fix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out the official 1.2.1 source
+        uses: actions/checkout@v4
+        with:
+          repository: killdano/mirrormsg
+          ref: c48a2485b3207dad2798c9a937e5c1d62c4bad8c
+          submodules: recursive
+          persist-credentials: false
+      - name: Backport the Google Messages pairing fix from MirrorMsg PR 20
+        shell: bash
+        run: |
+          fix_commit=cec5fb1cf6f589384f51717e039cbd32820896d7
+          libgm=third_party/mautrix-gmessages/pkg/libgm
+          git fetch --no-tags --depth=1 origin "$fix_commit"
+          git restore --source="$fix_commit" -- "$libgm/pair_google.go" "$libgm/pair_google_mirrormsg_test.go"
+          git diff --check
+          git diff --stat
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: combined-go/go.mod
+          cache-dependency-path: combined-go/go.sum
+      - name: Test the Google Messages library
+        working-directory: combined-go
+        run: go test -v go.mau.fi/mautrix-gmessages/pkg/libgm
+      - name: Rebuild the ARM64 bridge
+        shell: bash
+        run: |
+          mobile_version=$(cd combined-go && go list -m -f '{{.Version}}' golang.org/x/mobile)
+          go install "golang.org/x/mobile/cmd/gomobile@$mobile_version" "golang.org/x/mobile/cmd/gobind@$mobile_version"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          test -d "$ANDROID_NDK_HOME"
+          sh combined-go/bind.sh
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --stacktrace
+      - name: Sign and verify the custom APK
+        shell: bash
+        run: |
+          build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          apk=MirrorMsg-1.2.1-pairing-fix.apk
+          export MM_SIGNING_PASSWORD=$(openssl rand -hex 24)
+          keytool -genkeypair -keystore "$RUNNER_TEMP/mirrormsg-build.p12" -storetype PKCS12 \
+            -storepass:env MM_SIGNING_PASSWORD -alias mirrormsg -keyalg RSA -keysize 3072 \
+            -validity 3650 -dname 'CN=MirrorMsg custom build' -noprompt
+          "$build_tools/apksigner" sign --ks "$RUNNER_TEMP/mirrormsg-build.p12" --ks-key-alias mirrormsg \
+            --ks-pass env:MM_SIGNING_PASSWORD --out "$apk" app/build/outputs/apk/release/app-release-unsigned.apk
+          "$build_tools/apksigner" verify --verbose --print-certs "$apk"
+          "$build_tools/aapt" dump badging "$apk" | sed -n '/^package:/p; /^native-code:/p'
+          unzip -Z1 "$apk" | grep -x 'lib/arm64-v8a/libgojni.so'
+          sha256sum "$apk"
+      - name: Upload the installable APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: MirrorMsg-1.2.1-pairing-fix.apk
+          archive: false
+          if-no-files-found: error
