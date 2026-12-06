@@ -51,24 +51,60 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleRelease --stacktrace
-      - name: Sign and verify the custom APK
+      - name: Upload the unsigned release APK for signing
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-mirrormsg-apk
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Sign and verify the APK
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download the unsigned release APK
+        uses: actions/download-artifact@v8
+        with:
+          name: unsigned-mirrormsg-apk
+          path: unsigned
+      - name: Sign with the saved MirrorMsg key
+        shell: bash
+        env:
+          MM_KEYSTORE: ${{ secrets.MIRRORMSG_SIGNING_KEYSTORE }}
+          MM_SIGNING_PASSWORD: ${{ secrets.MIRRORMSG_SIGNING_PASSWORD }}
+        run: |
+          : "${MM_KEYSTORE:?MirrorMsg signing keystore is missing}"
+          : "${MM_SIGNING_PASSWORD:?MirrorMsg signing password is missing}"
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/mirrormsg-XXXXXX.p12")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$MM_KEYSTORE" | base64 --decode > "$keystore"
+          build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$build_tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias mirrormsg \
+            --ks-pass env:MM_SIGNING_PASSWORD --out MirrorMsg-1.2.1-pairing-fix-signed.apk \
+            unsigned/app-release-unsigned.apk
+      - name: Verify the APK and its signing certificate
         shell: bash
         run: |
+          apk=MirrorMsg-1.2.1-pairing-fix-signed.apk
           build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          apk=MirrorMsg-1.2.1-pairing-fix.apk
-          export MM_SIGNING_PASSWORD=$(openssl rand -hex 24)
-          keytool -genkeypair -keystore "$RUNNER_TEMP/mirrormsg-build.p12" -storetype PKCS12 \
-            -storepass:env MM_SIGNING_PASSWORD -alias mirrormsg -keyalg RSA -keysize 3072 \
-            -validity 3650 -dname 'CN=MirrorMsg custom build' -noprompt
-          "$build_tools/apksigner" sign --ks "$RUNNER_TEMP/mirrormsg-build.p12" --ks-key-alias mirrormsg \
-            --ks-pass env:MM_SIGNING_PASSWORD --out "$apk" app/build/outputs/apk/release/app-release-unsigned.apk
-          "$build_tools/apksigner" verify --verbose --print-certs "$apk"
+          verification=$("$build_tools/apksigner" verify --verbose --print-certs "$apk")
+          printf '%s\n' "$verification"
+          expected=bbdd9ba4a94d070b943eff34735a9c2af02b60cc733e9bafc30ebc18dddb1a4e
+          actual=$(printf '%s\n' "$verification" | sed -n 's/^.*certificate SHA-256 digest: //p')
+          if [[ "$actual" != "$expected" ]]; then
+            echo 'Unexpected MirrorMsg signing certificate' >&2
+            exit 1
+          fi
           "$build_tools/aapt" dump badging "$apk" | sed -n '/^package:/p; /^native-code:/p'
           unzip -Z1 "$apk" | grep -x 'lib/arm64-v8a/libgojni.so'
           sha256sum "$apk"
-      - name: Upload the installable APK
+      - name: Upload the signed APK
         uses: actions/upload-artifact@v7
         with:
-          path: MirrorMsg-1.2.1-pairing-fix.apk
+          path: MirrorMsg-1.2.1-pairing-fix-signed.apk
           archive: false
           if-no-files-found: error
