@@ -2,7 +2,7 @@ diff --git a/app/src/main/java/com/dano/mirrormsg/OpenBubblesService.kt b/app/sr
 new file mode 100644
 --- /dev/null
 +++ b/app/src/main/java/com/dano/mirrormsg/OpenBubblesService.kt
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,311 @@
 +package com.dano.mirrormsg
 +
 +import android.app.Activity
@@ -12,6 +12,8 @@ new file mode 100644
 +import android.content.Intent
 +import android.graphics.Bitmap
 +import android.graphics.BitmapFactory
++import android.graphics.drawable.BitmapDrawable
++import android.graphics.drawable.Icon
 +import android.os.Build
 +import android.os.Bundle
 +import android.os.SystemClock
@@ -209,7 +211,7 @@ new file mode 100644
 +        val groupName = style.conversationTitle?.toString().orEmpty()
 +        val title = groupName.ifBlank { sender }
 +        val text = latest.text?.toString().orEmpty()
-+        val image = preview(ctx, notification, latest)
++        val image = runCatching { preview(ctx, notification, latest) }.getOrNull()
 +        if (text.isBlank() && image == null) return
 +        val ts = latest.timestamp.takeIf { it > 0 } ?: sbn.postTime
 +        val msg = message(convoId, messageId, sender, ts, text, image)
@@ -280,7 +282,13 @@ new file mode 100644
 +            }
 +            ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
 +        }.getOrNull() else null
-+        val bitmap = attached ?: notification.extras.getParcelable<Bitmap>(Notification.EXTRA_PICTURE) ?: return null
++        val pictureIcon = if (Build.VERSION.SDK_INT >= 31 && attached == null) {
++            notification.extras.getParcelable<Icon>(Notification.EXTRA_PICTURE_ICON)
++                ?.takeIf { it.type == Icon.TYPE_BITMAP }
++                ?.loadDrawable(ctx) as? BitmapDrawable
++        } else null
++        val bitmap = attached ?: notification.extras.getParcelable<Bitmap>(Notification.EXTRA_PICTURE)
++            ?: pictureIcon?.bitmap ?: return null
 +        val edge = maxOf(bitmap.width, bitmap.height)
 +        val scaled = if (edge > MAX_PREVIEW_EDGE) {
 +            Bitmap.createScaledBitmap(bitmap, (bitmap.width.toLong() * MAX_PREVIEW_EDGE / edge).toInt().coerceAtLeast(1),
@@ -296,8 +304,13 @@ new file mode 100644
 +        error("OpenBubbles only provides notification previews")
 +
 +    override fun processInlineImage(mediaDataB64: String, maxW: Int, maxH: Int, maxBytes: Int, quality: Int): String =
-+        Mirror.bridge?.processInlineImageForWatch(mediaDataB64, maxW.toLong(), maxH.toLong(), maxBytes.toLong(), quality.toLong())
-+            ?: error("Image encoder is unavailable")
++        try {
++            fi.mirrormsg.mirrorbridge.Mirrorbridge.encodeImageForWatch(
++                mediaDataB64, maxW.toLong(), maxH.toLong(), maxBytes.toLong(), quality.toLong()
++            )
++        } catch (_: Exception) {
++            error("OpenBubbles preview could not be encoded")
++        }
 +
 +    private fun error(message: String) = JSONObject().put("error", message).toString()
 +}
