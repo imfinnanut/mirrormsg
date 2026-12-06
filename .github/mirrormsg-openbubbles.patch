@@ -1,0 +1,421 @@
+diff --git a/app/src/main/java/com/dano/mirrormsg/OpenBubblesService.kt b/app/src/main/java/com/dano/mirrormsg/OpenBubblesService.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/dano/mirrormsg/OpenBubblesService.kt
+@@ -0,0 +1,298 @@
++package com.dano.mirrormsg
++
++import android.app.Activity
++import android.app.Notification
++import android.app.RemoteInput
++import android.content.Context
++import android.content.Intent
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.os.Build
++import android.os.Bundle
++import android.os.SystemClock
++import android.provider.Settings
++import android.service.notification.StatusBarNotification
++import android.util.Base64
++import android.util.LruCache
++import androidx.annotation.Keep
++import androidx.core.app.NotificationCompat
++import androidx.core.app.NotificationManagerCompat
++import org.json.JSONArray
++import org.json.JSONObject
++import java.io.ByteArrayOutputStream
++import java.security.MessageDigest
++import java.util.UUID
++import java.util.concurrent.Executors
++
++/** Mirrors chats and actions exposed by OpenBubbles' Android notifications. */
++@Keep
++class OpenBubblesService : MessagingService {
++    companion object {
++        const val ID = "openbubbles"
++        const val PACKAGE = "com.openbubbles.messaging"
++        private const val CHAT_GUID = "chatGuid"
++        private const val MESSAGE_GUID = "messageGuid"
++        private const val MAX_PREVIEW_EDGE = 640
++        private const val REPLY_WINDOW_MS = 10 * 60 * 1000L
++        private val notifications = Executors.newSingleThreadExecutor()
++
++        fun onNotification(ctx: Context, sbn: StatusBarNotification) {
++            val svc = ServiceRegistry.byId(ctx, ID) as? OpenBubblesService ?: return
++            if (!svc.isEnabled(ctx)) return
++            if (Mirror.appContext == null) {
++                Mirror.loadSettings(ctx)
++                Mirror.appContext = ctx
++            }
++            if (!svc.isLoggedIn()) return
++            notifications.execute {
++                try {
++                    svc.capture(ctx, sbn)
++                } catch (e: Exception) {
++                    LogStore.w(ID, "Unable to mirror OpenBubbles notification: ${e.javaClass.simpleName}")
++                }
++            }
++        }
++    }
++
++    override val id = ID
++    override val displayName = "OpenBubbles"
++    override val supportsMarkRead = true
++
++    private data class RecentReply(val action: Notification.Action, val expiresAt: Long)
++    private val recentReplies = LruCache<String, RecentReply>(32)
++
++    private fun settings(ctx: Context) = ctx.getSharedPreferences("openbubbles", Context.MODE_PRIVATE)
++    private fun chats(ctx: Context) = ctx.getSharedPreferences("openbubbles_chats", Context.MODE_PRIVATE)
++    private fun hasAccess(ctx: Context) =
++        NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
++
++    fun isEnabled(ctx: Context) = settings(ctx).getBoolean("enabled", false)
++    private fun isInstalled(ctx: Context) = ctx.packageManager.getLaunchIntentForPackage(PACKAGE) != null
++    override fun isLoggedIn(): Boolean = Mirror.appContext?.let {
++        isEnabled(it) && isInstalled(it) && hasAccess(it)
++    } ?: false
++
++    fun status(ctx: Context): String = when {
++        !isInstalled(ctx) -> "Install OpenBubbles on your phone"
++        isEnabled(ctx) && !hasAccess(ctx) -> "Allow notification access"
++        isLoggedIn() -> "Mirroring Android notifications"
++        else -> "Mirror incoming chats"
++    }
++
++    override fun accountLabel() = "Notification access"
++    override fun connectIfPossible() = isLoggedIn()
++    override fun disconnect() = recentReplies.evictAll()
++
++    override fun startLogin(activity: Activity) {
++        if (!isInstalled(activity)) return
++        settings(activity).edit().putBoolean("enabled", true).apply()
++        if (!hasAccess(activity)) activity.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
++        PebbleListenerService.instance?.refreshSwitcher()
++    }
++
++    @Synchronized
++    override fun logout(context: Context) {
++        settings(context).edit().putBoolean("enabled", false).apply()
++        disconnect()
++        for (chat in chats(context).all.keys) {
++            MessageStore.clear(context, chat)
++            Mirror.backfillExhausted.remove(chat)
++            Notifier.cancel(context, chat)
++        }
++        chats(context).edit().clear().apply()
++        Mirror.dropCachedConvoLists(context, ID)
++        PebbleListenerService.instance?.refreshSwitcher()
++    }
++
++    override fun listConversations(count: Int): String {
++        val ctx = Mirror.appContext ?: return "{\"conversations\":[]}"
++        val rows = if (isLoggedIn()) chats(ctx).all.values.mapNotNull { value ->
++            val chat = runCatching { JSONObject(value as String) }.getOrNull() ?: return@mapNotNull null
++            val entry = chat.optString("conversationID")
++            val snippet = MessageStore.newestSnippet(ctx, entry) ?: return@mapNotNull null
++            val preview = if (snippet.isMe) "You: ${snippet.text}" else snippet.text
++            chat.put("latestMessage", JSONObject().put("displayContent", preview))
++            snippet.timestampMicros to chat
++        } else emptyList()
++        val items = JSONArray()
++        for ((_, chat) in rows.sortedByDescending { it.first }.take(count.coerceAtLeast(0))) items.put(chat)
++        return JSONObject().put("conversations", items).toString()
++    }
++
++    override fun fetchMessages(conversationId: String, count: Long, cursor: String): String {
++        val ctx = Mirror.appContext ?: return "{\"messages\":[]}"
++        if (!isLoggedIn() || !chats(ctx).contains(conversationId)) return "{\"messages\":[]}"
++        Mirror.backfillExhausted[conversationId] = true
++        if (cursor.isNotEmpty() || count <= 0) return "{\"messages\":[]}"
++        val messages = JSONObject(MessageStore.loadAsThreadJson(ctx, conversationId)).getJSONArray("messages")
++        val result = JSONArray()
++        val start = (messages.length() - count).coerceAtLeast(0).toInt()
++        for (i in start until messages.length()) result.put(messages.getJSONObject(i))
++        return JSONObject().put("messages", result).toString()
++    }
++
++    override fun replyTokenFor(conversationId: String) = ""
++
++    @Synchronized
++    override fun sendMessage(conversationId: String, text: String, replyToken: String): String {
++        val ctx = Mirror.appContext ?: return error("OpenBubbles is unavailable")
++        if (!isLoggedIn() || !chats(ctx).contains(conversationId)) return error("OpenBubbles is unavailable")
++        if (text.isBlank()) return error("Message is empty")
++        val current = activeNotification(conversationId)?.let { replyAction(it.notification) }
++        val recent = recentReplies.get(conversationId)?.takeIf { it.expiresAt > SystemClock.elapsedRealtime() }
++        val action = current ?: recent?.action ?: return error("An OpenBubbles notification is needed to reply")
++        val input = action.remoteInputs?.firstOrNull { it.allowFreeFormInput }
++            ?: return error("OpenBubbles did not provide a reply field")
++        val args = Intent()
++        val results = Bundle().apply { putCharSequence(input.resultKey, text) }
++        RemoteInput.addResultsToIntent(arrayOf(input), args, results)
++        val pending = action.actionIntent ?: return error("OpenBubbles reply is unavailable")
++        try {
++            pending.send(ctx, 0, args)
++        } catch (_: Exception) {
++            recentReplies.remove(conversationId)
++            return error("This OpenBubbles notification can no longer accept replies")
++        }
++        val sentId = "ob_sent_${UUID.randomUUID()}"
++        LiveRouter.ingestLiveMessage(ID, message(conversationId, sentId, "You", System.currentTimeMillis(), text, null, true).toString())
++        return JSONObject().put("ok", true).put("messageId", sentId).toString()
++    }
++
++    @Synchronized
++    override fun markRead(conversationId: String, messageId: String): String {
++        val ctx = Mirror.appContext ?: return error("OpenBubbles is unavailable")
++        if (!isLoggedIn()) return error("OpenBubbles is unavailable")
++        val stored = chats(ctx).getString(conversationId, null) ?: return error("OpenBubbles chat is unavailable")
++        val chat = JSONObject(stored)
++        if (!chat.optBoolean("unread")) return JSONObject().put("ok", true).toString()
++        val active = activeNotification(conversationId) ?: return error("No active OpenBubbles notification")
++        if (chat.optString("latestId") != key(active.notification, MESSAGE_GUID, "ob_msg_") ||
++            chat.optString("latestId") != messageId) return error("The OpenBubbles notification has changed")
++        val action = trustedActions(active.notification).firstOrNull {
++            if (Build.VERSION.SDK_INT >= 28) it.semanticAction == Notification.Action.SEMANTIC_ACTION_MARK_AS_READ
++            else it.title.toString().equals("Mark As Read", ignoreCase = true)
++        } ?: return error("OpenBubbles did not provide a mark-as-read action")
++        val pending = action.actionIntent ?: return error("OpenBubbles mark-as-read is unavailable")
++        try {
++            pending.send()
++        } catch (_: Exception) {
++            return error("OpenBubbles could not mark this chat as read")
++        }
++        // MirrorMsg opens threads before the user can compose a reply. Preserve
++        // that thread's reply action briefly when mark-as-read dismisses its alert.
++        replyAction(active.notification)?.let {
++            recentReplies.put(conversationId, RecentReply(it, SystemClock.elapsedRealtime() + REPLY_WINDOW_MS))
++        }
++        chats(ctx).edit().putString(conversationId, chat.put("unread", false).toString()).apply()
++        Notifier.cancel(ctx, conversationId)
++        Mirror.dropCachedConvoLists(ctx, ID)
++        return JSONObject().put("ok", true).toString()
++    }
++
++    @Synchronized
++    private fun capture(ctx: Context, sbn: StatusBarNotification) {
++        if (!isLoggedIn() || sbn.packageName != PACKAGE) return
++        val notification = sbn.notification
++        if (notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
++        // OpenBubbles sets this flag when it updates a notification with a sent message.
++        if (notification.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0) return
++        val convoId = key(notification, CHAT_GUID, "ob_") ?: return
++        val messageId = key(notification, MESSAGE_GUID, "ob_msg_") ?: return
++        val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notification) ?: return
++        val latest = style.messages.lastOrNull() ?: return
++        val sender = latest.person?.name?.toString().orEmpty().ifBlank { displayName }
++        val groupName = style.conversationTitle?.toString().orEmpty()
++        val title = groupName.ifBlank { sender }
++        val text = latest.text?.toString().orEmpty()
++        val image = preview(ctx, notification, latest)
++        if (text.isBlank() && image == null) return
++        val ts = latest.timestamp.takeIf { it > 0 } ?: sbn.postTime
++        val msg = message(convoId, messageId, sender, ts, text, image)
++        msg.put("groupName", groupName)
++        val previous = chats(ctx).getString(convoId, null)?.let { JSONObject(it) }
++        if (previous == null || (ts >= previous.optLong("latestMs") && messageId != previous.optString("latestId"))) {
++            val chat = JSONObject().put("conversationID", convoId).put("name", title)
++                .put("type", "IMESSAGE").put("unread", true)
++                .put("latestId", messageId).put("latestMs", ts)
++            chats(ctx).edit().putString(convoId, chat.toString()).apply()
++            Mirror.dropCachedConvoLists(ctx, ID)
++        }
++        // MessageStore's ID-based merge suppresses duplicate alerts and keeps
++        // richer data if a notification is reposted after its URI grant expires.
++        if (image == null && previous?.optString("latestId") == messageId) {
++            val thread = MessageStore.load(ctx, convoId)
++            for (i in 0 until thread.length()) {
++                val cached = thread.optJSONObject(i) ?: continue
++                if (cached.optString("messageID") == messageId &&
++                    cached.optJSONArray("messageInfo")?.optJSONObject(0)?.has("mediaContent") == true) return
++            }
++        }
++        LiveRouter.ingestLiveMessage(ID, msg.toString())
++    }
++
++    private fun activeNotification(conversationId: String): StatusBarNotification? = runCatching {
++        BeeperNotificationListenerService.instance?.activeNotifications
++            ?.filter { it.packageName == PACKAGE && key(it.notification, CHAT_GUID, "ob_") == conversationId }
++            ?.maxByOrNull { it.postTime }
++    }.getOrNull()
++
++    private fun trustedActions(notification: Notification) = notification.actions.orEmpty()
++        .filter { it.actionIntent?.creatorPackage == PACKAGE }
++
++    private fun replyAction(notification: Notification) = trustedActions(notification)
++        .firstOrNull { action -> action.remoteInputs?.any { it.allowFreeFormInput } == true }
++
++    private fun key(notification: Notification, field: String, prefix: String): String? {
++        val guid = notification.extras.getString(field)?.takeIf { it.isNotBlank() } ?: return null
++        val hash = MessageDigest.getInstance("SHA-256").digest(guid.toByteArray(Charsets.UTF_8))
++        return prefix + Base64.encodeToString(hash, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
++    }
++
++    private fun message(
++        conversationId: String, messageId: String, sender: String, ts: Long,
++        text: String, image: String?, isMe: Boolean = false
++    ): JSONObject {
++        val content = JSONObject().put("messageContent", JSONObject().put("content", text.ifBlank { "[Image]" }))
++        if (image != null) content.put("mediaContent", JSONObject().put("format", "IMAGE")
++            .put("mimeType", "image/jpeg").put("mediaData", image))
++        val participant = JSONObject().put("isMe", isMe).put("firstName", sender).put("fullName", sender)
++        return JSONObject().put("conversationID", conversationId).put("messageID", messageId)
++            .put("timestamp", (ts * 1000L).toString()).put("senderParticipant", participant)
++            .put("messageInfo", JSONArray().put(content))
++    }
++
++    @Suppress("DEPRECATION")
++    private fun preview(ctx: Context, notification: Notification, msg: NotificationCompat.MessagingStyle.Message): String? {
++        val uri = msg.dataUri
++        val attached = if (uri?.scheme == "content" && msg.dataMimeType?.startsWith("image/") == true) runCatching {
++            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
++            ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
++            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
++            val options = BitmapFactory.Options()
++            val largestEdge = maxOf(bounds.outWidth, bounds.outHeight)
++            while (largestEdge / options.inSampleSize.coerceAtLeast(1) > MAX_PREVIEW_EDGE * 2) {
++                options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
++            }
++            ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
++        }.getOrNull() else null
++        val bitmap = attached ?: notification.extras.getParcelable<Bitmap>(Notification.EXTRA_PICTURE) ?: return null
++        val edge = maxOf(bitmap.width, bitmap.height)
++        val scaled = if (edge > MAX_PREVIEW_EDGE) {
++            Bitmap.createScaledBitmap(bitmap, (bitmap.width.toLong() * MAX_PREVIEW_EDGE / edge).toInt().coerceAtLeast(1),
++                (bitmap.height.toLong() * MAX_PREVIEW_EDGE / edge).toInt().coerceAtLeast(1), true)
++        } else bitmap
++        return ByteArrayOutputStream().use { out ->
++            if (!scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)) null
++            else Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
++        }
++    }
++
++    override fun downloadImage(mediaId: String, decryptionKeyB64: String, maxW: Int, maxH: Int, maxBytes: Int, quality: Int) =
++        error("OpenBubbles only provides notification previews")
++
++    override fun processInlineImage(mediaDataB64: String, maxW: Int, maxH: Int, maxBytes: Int, quality: Int): String =
++        Mirror.bridge?.processInlineImageForWatch(mediaDataB64, maxW.toLong(), maxH.toLong(), maxBytes.toLong(), quality.toLong())
++            ?: error("Image encoder is unavailable")
++
++    private fun error(message: String) = JSONObject().put("error", message).toString()
++}
+diff --git a/app/src/main/java/com/dano/mirrormsg/ServiceRegistry.kt b/app/src/main/java/com/dano/mirrormsg/ServiceRegistry.kt
+--- a/app/src/main/java/com/dano/mirrormsg/ServiceRegistry.kt
++++ b/app/src/main/java/com/dano/mirrormsg/ServiceRegistry.kt
+@@ -36,7 +36,8 @@
+      * update its entry here too.
+      */
+     private val CANDIDATES = listOf(
+-        "com.dano.mirrormsg.GoogleMessagesService",
++        "com.dano.mirrormsg.GoogleMessagesService",
++        "com.dano.mirrormsg.OpenBubblesService",
+         "com.dano.mirrormsg.FacebookMessengerService",
+         "com.dano.mirrormsg.WhatsAppService",
+         "com.dano.mirrormsg.TelegramService",
+diff --git a/app/src/main/java/com/dano/mirrormsg/BeeperNotificationListenerService.kt b/app/src/main/java/com/dano/mirrormsg/BeeperNotificationListenerService.kt
+--- a/app/src/main/java/com/dano/mirrormsg/BeeperNotificationListenerService.kt
++++ b/app/src/main/java/com/dano/mirrormsg/BeeperNotificationListenerService.kt
+@@ -45,7 +45,10 @@
+     override fun onListenerConnected() {
+         connected = true
+         instance = this
+-        LogStore.i(TAG, "Beeper-Notif: listener connected")
++        LogStore.i(TAG, "Beeper-Notif: listener connected")
++        if (ServiceRegistry.byId(applicationContext, OpenBubblesService.ID)?.isLoggedIn() == true) {
++            PebbleListenerService.instance?.refreshSwitcher()
++        }
+     }
+ 
+     override fun onListenerDisconnected() {
+@@ -66,7 +69,11 @@
+ 
+     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+         val n = sbn ?: return
+-        if (n.packageName != BEEPER_PACKAGE) return
++        if (n.packageName == OpenBubblesService.PACKAGE) {
++            OpenBubblesService.onNotification(applicationContext, n)
++            return
++        }
++        if (n.packageName != BEEPER_PACKAGE) return
+         val ctx = Mirror.appContext ?: applicationContext
+         thread(name = "beeper-notif") {
+             BeeperImages.onBeeperNotification(ctx, n)
+diff --git a/app/src/main/java/com/dano/mirrormsg/MainActivity.kt b/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
+--- a/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
++++ b/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
+@@ -794,8 +794,18 @@
+                 textSize = 14f; setTextColor(p.subtext)
+             })
+         } else {
+-            natives.forEachIndexed { i, svc ->
+-                if (i > 0) addDivider(accCard, p)
++            natives.forEachIndexed { i, svc ->
++                if (i > 0) addDivider(accCard, p)
++                if (svc is OpenBubblesService) {
++                    val connected = svc.isLoggedIn()
++                    addAccountRow(accCard, p, svc.displayName, svc.status(this),
++                        if (connected) "Disable" else "Enable",
++                        active = connected, isReal = true, muteId = svc.id.takeIf { connected }) {
++                        if (connected) svc.logout(this) else svc.startLogin(this)
++                        renderHome()
++                    }
++                    return@forEachIndexed
++                }
+                 // Native accounts that expose channel/folder sub-accounts (Telegram
+                 // folders, Discord servers) get a "SHOW ALL" amber lamp to the LEFT
+                 // of mute — same button the Beeper section uses. Default collapsed;
+diff --git a/app/src/main/java/com/dano/mirrormsg/DeepLink.kt b/app/src/main/java/com/dano/mirrormsg/DeepLink.kt
+--- a/app/src/main/java/com/dano/mirrormsg/DeepLink.kt
++++ b/app/src/main/java/com/dano/mirrormsg/DeepLink.kt
+@@ -269,8 +269,10 @@
+ 
+     /** Best intent to open the owning account's native app for this conversation,
+      *  or null if none applies (caller then opens MirrorMsg itself). */
+-    fun openForService(ctx: Context, serviceId: String?, address: String): Intent? =
+-        openConversationOrInbox(ctx, ConvoTarget(protocolForService(ctx, serviceId), address))
++    fun openForService(ctx: Context, serviceId: String?, address: String): Intent? {
++        if (serviceId == OpenBubblesService.ID) return launchIntentFor(ctx, OpenBubblesService.PACKAGE)
++        return openConversationOrInbox(ctx, ConvoTarget(protocolForService(ctx, serviceId), address))
++    }
+ 
+     fun openConversation(ctx: Context, target: ConvoTarget): Intent? {
+         val h = handlers.firstOrNull { it.protocol == target.protocol && it.canHandle(ctx, target) }
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -71,7 +71,8 @@
+              content provider is resolvable — without this the query returns
+              null with no thrown error. Provider authority declared explicitly
+              as a belt-and-suspenders alongside the package entry. -->
+-        <package android:name="com.beeper.android" />
++        <package android:name="com.beeper.android" />
++        <package android:name="com.openbubbles.messaging" />
+         <provider android:authorities="com.beeper.api" />
+         <!-- MirrorMap Dash: the only caller of the Dash Cam picker and send service,
+              and the message card service MirrorMsg binds (MapCard); its signing
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -46,13 +46,13 @@
+         // or lowered — it is Play's only ordering signal. Continues the internal
+         // sideload sequence (15) rather than restarting, so no previously-installed
+         // build outranks a Play build.
+-        versionCode = 25
+-        // The public-facing string. Play users have never seen a MirrorMsg build,
+-        // so the first listing is 1.0 (matching the release notes) even though
+-        // internal sideloads had run to 1.1.2. If you'd rather keep continuity with
+-        // those internal numbers, make this "1.2.0" — versionName has no ordering
+-        // rules of its own; only versionCode matters to Play.
+-        versionName = "1.2.1"
++        versionCode = 26
++        // The public-facing string. Play users have never seen a MirrorMsg build,
++        // so the first listing is 1.0 (matching the release notes) even though
++        // internal sideloads had run to 1.1.2. If you'd rather keep continuity with
++        // those internal numbers, make this "1.2.0" — versionName has no ordering
++        // rules of its own; only versionCode matters to Play.
++        versionName = "1.2.1-openbubbles"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+         // arm64 only — Go bridge is the only native code now that GeckoView is gone.
+         ndk {
