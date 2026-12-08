@@ -27,6 +27,16 @@ jobs:
           git restore --source="$fix_commit" -- "$libgm/pair_google.go" "$libgm/pair_google_mirrormsg_test.go"
           git diff --check
           git diff --stat
+      - name: Set the in-place upgrade version and verify the Android source
+        shell: bash
+        run: |
+          sed -i 's/^        versionCode = 25$/        versionCode = 27/' app/build.gradle.kts
+          grep -Fx '        versionCode = 27' app/build.gradle.kts
+          if git grep -in openbubbles -- app/src/main; then
+            echo 'Unexpected OpenBubbles integration in the Android source' >&2
+            exit 1
+          fi
+          git diff --check
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -84,12 +94,12 @@ jobs:
           printf '%s' "$MM_KEYSTORE" | base64 --decode > "$keystore"
           build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           "$build_tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias mirrormsg \
-            --ks-pass env:MM_SIGNING_PASSWORD --out MirrorMsg-1.2.1-pairing-fix-signed.apk \
+            --ks-pass env:MM_SIGNING_PASSWORD --out MirrorMsg-1.2.1-pairing-fix-v27.apk \
             unsigned/app-release-unsigned.apk
       - name: Verify the APK and its signing certificate
         shell: bash
         run: |
-          apk=MirrorMsg-1.2.1-pairing-fix-signed.apk
+          apk=MirrorMsg-1.2.1-pairing-fix-v27.apk
           build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           verification=$("$build_tools/apksigner" verify --verbose --print-certs "$apk")
           printf '%s\n' "$verification"
@@ -99,12 +109,14 @@ jobs:
             echo 'Unexpected MirrorMsg signing certificate' >&2
             exit 1
           fi
-          "$build_tools/aapt" dump badging "$apk" | sed -n '/^package:/p; /^native-code:/p'
+          badging=$("$build_tools/aapt" dump badging "$apk")
+          printf '%s\n' "$badging" | sed -n '/^package:/p; /^native-code:/p'
+          grep -Fq "package: name='com.dano.mirrormsg' versionCode='27' " <<< "$badging"
           unzip -Z1 "$apk" | grep -x 'lib/arm64-v8a/libgojni.so'
           sha256sum "$apk"
       - name: Upload the signed APK
         uses: actions/upload-artifact@v7
         with:
-          path: MirrorMsg-1.2.1-pairing-fix-signed.apk
+          path: MirrorMsg-1.2.1-pairing-fix-v27.apk
           archive: false
           if-no-files-found: error
