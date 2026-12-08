@@ -1,0 +1,135 @@
+name: MirrorMsg 1.2.1 notification history
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out the official 1.2.1 source
+        uses: actions/checkout@v4
+        with:
+          repository: killdano/mirrormsg
+          ref: c48a2485b3207dad2798c9a937e5c1d62c4bad8c
+          submodules: recursive
+          persist-credentials: false
+      - name: Backport the Google Messages pairing fix from MirrorMsg PR 20
+        shell: bash
+        run: |
+          fix_commit=cec5fb1cf6f589384f51717e039cbd32820896d7
+          libgm=third_party/mautrix-gmessages/pkg/libgm
+          git fetch --no-tags --depth=1 origin "$fix_commit"
+          git restore --source="$fix_commit" -- "$libgm/pair_google.go" "$libgm/pair_google_mirrormsg_test.go"
+          git diff --check
+          git diff --stat
+      - name: Check out the notification history patch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: fork-patch
+          sparse-checkout: .github/mirrormsg-notification-history.patch
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Apply the notification history patch
+        run: |
+          git apply --check -- fork-patch/.github/mirrormsg-notification-history.patch
+          git apply -- fork-patch/.github/mirrormsg-notification-history.patch
+          git diff --check
+      - name: Set the in-place upgrade version and verify the Android source
+        shell: bash
+        run: |
+          sed -i 's/^        versionCode = 25$/        versionCode = 28/' app/build.gradle.kts
+          grep -Fx '        versionCode = 28' app/build.gradle.kts
+          if git grep -in openbubbles -- app/src/main; then
+            echo 'Unexpected OpenBubbles integration in the Android source' >&2
+            exit 1
+          fi
+          git diff --check
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: combined-go/go.mod
+          cache-dependency-path: combined-go/go.sum
+      - name: Test Google Messages pairing and compile the Discord bridge
+        working-directory: combined-go
+        run: go test -v go.mau.fi/mautrix-gmessages/pkg/libgm ./discordbridge
+      - name: Rebuild the ARM64 bridge
+        shell: bash
+        run: |
+          mobile_version=$(cd combined-go && go list -m -f '{{.Version}}' golang.org/x/mobile)
+          go install "golang.org/x/mobile/cmd/gomobile@$mobile_version" "golang.org/x/mobile/cmd/gobind@$mobile_version"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          test -d "$ANDROID_NDK_HOME"
+          sh combined-go/bind.sh
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --stacktrace
+      - name: Upload the unsigned release APK for signing
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-mirrormsg-apk
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Sign and verify the APK
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download the unsigned release APK
+        uses: actions/download-artifact@v8
+        with:
+          name: unsigned-mirrormsg-apk
+          path: unsigned
+      - name: Sign with the saved MirrorMsg key
+        shell: bash
+        env:
+          MM_KEYSTORE: ${{ secrets.MIRRORMSG_SIGNING_KEYSTORE }}
+          MM_SIGNING_PASSWORD: ${{ secrets.MIRRORMSG_SIGNING_PASSWORD }}
+        run: |
+          : "${MM_KEYSTORE:?MirrorMsg signing keystore is missing}"
+          : "${MM_SIGNING_PASSWORD:?MirrorMsg signing password is missing}"
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/mirrormsg-XXXXXX.p12")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$MM_KEYSTORE" | base64 --decode > "$keystore"
+          build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$build_tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias mirrormsg \
+            --ks-pass env:MM_SIGNING_PASSWORD --out MirrorMsg-1.2.1-notification-history-v28.apk \
+            unsigned/app-release-unsigned.apk
+      - name: Verify the APK and its signing certificate
+        shell: bash
+        run: |
+          apk=MirrorMsg-1.2.1-notification-history-v28.apk
+          build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          verification=$("$build_tools/apksigner" verify --verbose --print-certs "$apk")
+          printf '%s\n' "$verification"
+          expected=bbdd9ba4a94d070b943eff34735a9c2af02b60cc733e9bafc30ebc18dddb1a4e
+          actual=$(printf '%s\n' "$verification" | sed -n 's/^.*certificate SHA-256 digest: //p')
+          if [[ "$actual" != "$expected" ]]; then
+            echo 'Unexpected MirrorMsg signing certificate' >&2
+            exit 1
+          fi
+          badging=$("$build_tools/aapt" dump badging "$apk")
+          printf '%s\n' "$badging" | sed -n '/^package:/p; /^native-code:/p'
+          grep -Fq "package: name='com.dano.mirrormsg' versionCode='28' " <<< "$badging"
+          unzip -Z1 "$apk" | grep -x 'lib/arm64-v8a/libgojni.so'
+          sha256sum "$apk"
+      - name: Upload the signed APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: MirrorMsg-1.2.1-notification-history-v28.apk
+          archive: false
+          if-no-files-found: error
