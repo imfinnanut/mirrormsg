@@ -1,0 +1,659 @@
+diff --git a/app/src/main/java/com/dano/mirrormsg/NotificationHistory.kt b/app/src/main/java/com/dano/mirrormsg/NotificationHistory.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/dano/mirrormsg/NotificationHistory.kt
+@@ -0,0 +1,109 @@
++package com.dano.mirrormsg
++
++import android.content.Context
++import android.content.SharedPreferences
++import org.json.JSONArray
++import org.json.JSONObject
++
++/** Bounded, on-device notification diagnostics. No message or account IDs are stored. */
++object NotificationHistory {
++    private const val LIMIT = 50
++    private const val PREFS = "notification_history"
++    private const val ENABLED = "enabled"
++    private const val ENTRIES = "entries"
++    private const val SEQUENCE = "sequence"
++
++    enum class Outcome(val summary: String) {
++        RECEIVED("Processing message"),
++        INCOMPLETE("Skipped: missing message data"),
++        DUPLICATE("Skipped: message was already in the chat"),
++        STALE("Skipped: message timestamp was outside the alert window"),
++        NETWORK_SILENT("Skipped: network marked the message silent"),
++        ACCOUNT_MUTED("Skipped: account is muted in MirrorMsg"),
++        WAITING_FOR_IMAGE("Waiting for an attachment"),
++        ANDROID_PENDING("Preparing Android notification"),
++        ANDROID_POSTED("Posted to Android for Pebble to forward"),
++        ANDROID_APP_BLOCKED("Blocked: Android notifications for MirrorMsg are off"),
++        ANDROID_CHANNEL_BLOCKED("Blocked: the MirrorMsg Messages channel is off"),
++        ANDROID_CHANNEL_QUIET("Posted to a low-importance Android channel"),
++        ANDROID_ERROR("Android notification failed"),
++        WATCH_COALESCED("Combined with another Pebble alert for this chat"),
++        WATCH_DISCONNECTED("No connected Pebble answered the launch request"),
++        WATCH_CLOSED("The Pebble app closed before the alert was sent"),
++        WATCH_RECORDING("Waiting for voice recording to finish"),
++        WATCH_PENDING("Requesting an in-app Pebble alert"),
++        WATCH_REQUESTED("Handed the alert to the MirrorMsg Pebble service"),
++        WATCH_CHAT_MISSING("The chat was missing from the Pebble conversation list"),
++        WATCH_UNAVAILABLE("MirrorMsg Pebble service was unavailable"),
++        WATCH_ERROR("In-app Pebble alert request failed"),
++        DASH_ACCEPTED("MirrorMap Dash accepted the alert"),
++        ROUTER_ERROR("MirrorMsg could not process this message")
++    }
++
++    data class Entry(val timeMillis: Long, val network: String, val outcome: Outcome)
++
++    class Trace internal constructor(private val prefs: SharedPreferences, private val entryId: Long) {
++        fun mark(outcome: Outcome) = update(prefs, entryId, outcome)
++    }
++
++    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++
++    fun isEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(ENABLED, false)
++
++    @Synchronized
++    fun setEnabled(ctx: Context, enabled: Boolean) {
++        prefs(ctx).edit().putBoolean(ENABLED, enabled).apply()
++    }
++
++    @Synchronized
++    fun begin(ctx: Context, serviceId: String, discordDm: Boolean): Trace? {
++        val prefs = prefs(ctx)
++        if (!prefs.getBoolean(ENABLED, false)) return null
++        val rows = read(prefs)
++        while (rows.length() >= LIMIT) rows.remove(0)
++        val id = prefs.getLong(SEQUENCE, 0L) + 1L
++        val network = when {
++            discordDm && serviceId == "discord" -> "Discord DM"
++            serviceId == "dcbeeper" -> "Discord (Beeper)"
++            else -> ServiceRegistry.byId(ctx, serviceId)?.displayName ?: "Messages"
++        }
++        rows.put(JSONObject().put("id", id).put("time", System.currentTimeMillis())
++            .put("network", network).put("outcome", Outcome.RECEIVED.name))
++        prefs.edit().putString(ENTRIES, rows.toString()).putLong(SEQUENCE, id).apply()
++        return Trace(prefs, id)
++    }
++
++    @Synchronized
++    private fun update(prefs: SharedPreferences, id: Long, outcome: Outcome) {
++        if (!prefs.getBoolean(ENABLED, false)) return
++        val rows = read(prefs)
++        for (i in rows.length() - 1 downTo 0) {
++            val row = rows.optJSONObject(i) ?: continue
++            if (row.optLong("id") != id) continue
++            val previous = row.optString("outcome")
++            if (previous == outcome.name) return
++            if (outcome == Outcome.ROUTER_ERROR &&
++                previous != Outcome.RECEIVED.name && previous != Outcome.ANDROID_PENDING.name) return
++            row.put("outcome", outcome.name)
++            prefs.edit().putString(ENTRIES, rows.toString()).apply()
++            return
++        }
++    }
++
++    @Synchronized
++    fun entries(ctx: Context): List<Entry> {
++        val rows = read(prefs(ctx))
++        return (rows.length() - 1 downTo 0).mapNotNull { i ->
++            val row = rows.optJSONObject(i) ?: return@mapNotNull null
++            val outcome = Outcome.entries.firstOrNull { it.name == row.optString("outcome") }
++                ?: return@mapNotNull null
++            Entry(row.optLong("time"), row.optString("network"), outcome)
++        }
++    }
++
++    private fun read(prefs: SharedPreferences): JSONArray = try {
++        JSONArray(prefs.getString(ENTRIES, "[]") ?: "[]")
++    } catch (_: org.json.JSONException) {
++        JSONArray()
++    }
++}
+diff --git a/app/src/main/java/com/dano/mirrormsg/LiveRouter.kt b/app/src/main/java/com/dano/mirrormsg/LiveRouter.kt
+--- a/app/src/main/java/com/dano/mirrormsg/LiveRouter.kt
++++ b/app/src/main/java/com/dano/mirrormsg/LiveRouter.kt
+@@ -8,6 +8,7 @@
+ import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withTimeoutOrNull
+ import org.json.JSONObject
++import com.dano.mirrormsg.NotificationHistory.Outcome
+ 
+ /**
+  * Process-lifetime home for incoming-message routing (store + notify + force-open).
+@@ -87,16 +88,28 @@
+             LogStore.w(TAG, "ingestLiveMessage: no appContext yet — dropping message")
+             return
+         }
++        var trace: NotificationHistory.Trace? = null
+         try {
+             val m = JSONObject(jsonPayload)
++            val sp = m.optJSONObject("senderParticipant")
++            val status = m.optJSONObject("messageStatus")?.optString("status").orEmpty()
++            // Some networks omit the participant on messages sent by this account.
++            val isMe = sp?.optBoolean("isMe") == true || m.optBoolean("isMe") ||
++                m.optBoolean("fromMe") || status.startsWith("OUTGOING")
++            if (!isMe) trace = NotificationHistory.begin(ctx, ownerServiceId, m.optBoolean("directMessage"))
++
+             val convoId = m.optString("conversationID")
+-            if (convoId.isEmpty()) return
+-            // Only store messages that are complete (have content or media).
+             val infos = m.optJSONArray("messageInfo")
+-            if (infos == null || infos.length() == 0) return
+-            MessageStore.mergeOne(ctx, convoId, m)
+-            val changed = MessageStore.lastMergeChanged
+-            val added = MessageStore.lastMergeAdded
++            if (convoId.isEmpty() || infos == null || infos.length() == 0) {
++                trace?.mark(Outcome.INCOMPLETE)
++                return
++            }
++            // The merge counters are shared between networks. Read them under
++            // the same lock as the write so concurrent arrivals cannot swap them.
++            val (added, changed) = synchronized(MessageStore) {
++                MessageStore.mergeOne(ctx, convoId, m) to MessageStore.lastMergeChanged
++            }
++            if (changed == 0) trace?.mark(Outcome.DUPLICATE)
+ 
+             // Google Messages embeds the full current reaction set (RCS tapbacks) on
+             // every message update. Apply it to the source-agnostic ReactionStore as
+@@ -144,18 +157,6 @@
+                     PebbleListenerService.onLiveMessage(convoId, ownerServiceId)
+                 }
+ 
+-                val sp = m.optJSONObject("senderParticipant")
+-                // Direction must NOT rely solely on senderParticipant.isMe: some
+-                // events (e.g. a re-synced archived thread, or certain outgoing
+-                // rows) arrive with NO senderParticipant block at all, so that
+-                // read defaults to false and an OUTGOING message gets mistaken for
+-                // incoming — which force-opened the enhanced view on our OWN sent
+-                // message. Treat it as ours if ANY of these say so.
+-                val statusForDir = m.optJSONObject("messageStatus")?.optString("status") ?: ""
+-                val isMe = (sp?.optBoolean("isMe", false) ?: false) ||
+-                           m.optBoolean("isMe", false) ||
+-                           m.optBoolean("fromMe", false) ||
+-                           statusForDir.startsWith("OUTGOING")
+                 val msgId = m.optString("messageID").ifEmpty {
+                     m.optJSONObject("anotherMessageID")?.optString("messageID") ?: ""
+                 }
+@@ -170,7 +171,6 @@
+                 // already COMPLETE. So AUTO_DOWNLOADING is our "this is probably
+                 // an image" signal — used to hold the notification in hybrid mode
+                 // so a picture force-opens instead of first flashing a text alert.
+-                val status = m.optJSONObject("messageStatus")?.optString("status") ?: ""
+                 val downloadingMedia = status == "INCOMING_AUTO_DOWNLOADING"
+ 
+                 if (!isMe) {
+@@ -201,6 +201,7 @@
+                     val ageMs = System.currentTimeMillis() - tsMillis
+                     val isRecent = tsMillis > 0 && ageMs in -120_000..ROUTE_MAX_AGE_MS
+                     if (added > 0 && !isRecent) {
++                        trace?.mark(Outcome.STALE)
+                         LogStore.i(TAG, "routeIncoming: SKIP stale convo $convoId (ageMs=$ageMs, ts=$tsMillis) — re-sync, not a new message")
+                     }
+                     // Diagnostic logs (test builds): a new incoming message, as shapes.
+@@ -236,10 +237,11 @@
+                             // full body (so we don't get a bare "[Image]" first and
+                             // a second notification when the caption/image lands).
+                             heldForImage.add(msgId)
++                            trace?.mark(Outcome.WAITING_FOR_IMAGE)
+                             LogStore.i(TAG, "Holding notification for downloading media msg $msgId (mode=${Mirror.notifyMode})")
+                         } else {
+                             if (hasImage && msgId.isNotEmpty()) imageForceOpened.add(msgId)
+-                            routeIncoming(convoId, sender, body, groupName, silent, hasImage, ownerServiceId, msgId, NotificationImages.refFor(m))
++                            routeIncoming(convoId, sender, body, groupName, silent, hasImage, ownerServiceId, msgId, NotificationImages.refFor(m), trace = trace)
+                         }
+                     } else if (msgId.isNotEmpty() && heldForImage.contains(msgId)
+                                && !imageForceOpened.contains(msgId)) {
+@@ -250,7 +252,7 @@
+                             imageForceOpened.add(msgId)   // handled once
+                             if (Mirror.notifyMode == Mirror.MODE_HYBRID) {
+                                 LogStore.i(TAG, "Late image attach -> hybrid force-open for msg $msgId")
+-                                routeIncoming(convoId, sender, body, groupName, silent, true, ownerServiceId, msgId, NotificationImages.refFor(m))
++                                routeIncoming(convoId, sender, body, groupName, silent, true, ownerServiceId, msgId, NotificationImages.refFor(m), trace = trace)
+                             } else {
+                                 // Notify mode: still a notification (routeIncoming's
+                                 // mode check prevents a force-open), but pass TRUE so
+@@ -258,18 +260,23 @@
+                                 // then lands on the enhanced view (straight to the
+                                 // picture) instead of the chat thread.
+                                 LogStore.i(TAG, "Late image attach -> notify [Image] for msg $msgId")
+-                                routeIncoming(convoId, sender, body, groupName, silent, true, ownerServiceId, msgId, NotificationImages.refFor(m))
++                                routeIncoming(convoId, sender, body, groupName, silent, true, ownerServiceId, msgId, NotificationImages.refFor(m), trace = trace)
+                             }
+                         } else if (status == "INCOMING_COMPLETE") {
+                             // Completed with no media after all -> notify text once.
+                             imageForceOpened.add(msgId)
+                             LogStore.i(TAG, "Held media never arrived -> notify text for msg $msgId")
+-                            routeIncoming(convoId, sender, body, groupName, silent, false, ownerServiceId, msgId)
++                            routeIncoming(convoId, sender, body, groupName, silent, false, ownerServiceId, msgId, trace = trace)
++                        } else {
++                            trace?.mark(Outcome.WAITING_FOR_IMAGE)
+                         }
++                    } else if (added == 0) {
++                        trace?.mark(Outcome.DUPLICATE)
+                     }
+                 }
+             }
+         } catch (e: Exception) {
++            trace?.mark(Outcome.ROUTER_ERROR)
+             LogStore.e(TAG, "handleLiveMessage failed", e)
+         }
+     }
+@@ -427,11 +434,13 @@
+     }
+ 
+     /** Route an incoming message per the selected notify mode. */
+-    private fun routeIncoming(convoId: String, sender: String, body: String, groupName: String, silent: Boolean, hasImage: Boolean, ownerServiceId: String, msgId: String, mediaRef: NotificationImages.Ref? = null) {
++    private fun routeIncoming(convoId: String, sender: String, body: String, groupName: String, silent: Boolean, hasImage: Boolean, ownerServiceId: String, msgId: String, mediaRef: NotificationImages.Ref? = null,
++                              trace: NotificationHistory.Trace? = null) {
+         val ctx = Mirror.appContext ?: return
+         // Per-message silence from the source's own settings (e.g. a muted Discord
+         // server/channel). Stored already, browsable on the watch — just no alert.
+         if (silent) {
++            trace?.mark(Outcome.NETWORK_SILENT)
+             LogStore.i(TAG, "routeIncoming: message silenced by source settings — no notify/PN (still stored)")
+             // Not worth an upload by itself; carried to the next one (see "incoming").
+             Diag.event("route", "svc" to ownerServiceId, "via" to "silenced", carry = true)
+@@ -440,13 +449,15 @@
+         // Mute: the message is already in the MessageStore (browsable on the watch),
+         // but a muted account never alerts — no notification, no force-open/PN.
+         if (MuteState.isMuted(ctx, ownerServiceId)) {
++            trace?.mark(Outcome.ACCOUNT_MUTED)
+             LogStore.i(TAG, "routeIncoming: $ownerServiceId is muted — no notify/PN (message still stored)")
+             Diag.event("route", "svc" to ownerServiceId, "via" to "muted", carry = true)
+             return
+         }
+         // The watch is recording a voice message (VoiceRec): a notification or a force-open
+         // now would stop its microphone, so this one waits until the recording is over.
+-        if (VoiceRec.hold { routeIncoming(convoId, sender, body, groupName, false, hasImage, ownerServiceId, msgId, mediaRef) }) {
++        if (VoiceRec.hold { routeIncoming(convoId, sender, body, groupName, false, hasImage, ownerServiceId, msgId, mediaRef, trace) }) {
++            trace?.mark(Outcome.WATCH_RECORDING)
+             LogStore.i(TAG, "routeIncoming: held while the watch records a voice message")
+             Diag.event("route", "svc" to ownerServiceId, "via" to "held", worthy = true)
+             return
+@@ -491,15 +502,15 @@
+             Diag.event("route", "svc" to ownerServiceId, "via" to (if (card) "card" else "ian"),
+                 "mode" to mode, "img" to hasImage, "watchOpen" to watchOpen, "sameChat" to sameChatOpen, worthy = true)
+             if (card) {
+-                offerCard(ctx, convoId, sender, body, groupName, hasImage, ownerServiceId, msgId, mediaRef)
++                offerCard(ctx, convoId, sender, body, groupName, hasImage, ownerServiceId, msgId, mediaRef, trace)
+             } else {
+-                forceOpenWatch(convoId, Schema.VIEW_ENHANCED, ownerServiceId)
++                forceOpenWatch(convoId, Schema.VIEW_ENHANCED, ownerServiceId, trace = trace)
+             }
+         } else {
+             LogStore.i(TAG, "routeIncoming: pebble notification convo $convoId (mode=$mode, img=$hasImage, watchOpen=$watchOpen)")
+             Diag.event("route", "svc" to ownerServiceId, "via" to "notification",
+                 "mode" to mode, "img" to hasImage, "watchOpen" to watchOpen, worthy = true)
+-            postNotification(ctx, convoId, sender, body, groupName, hasImage, ownerServiceId, msgId, mediaRef)
++            postNotification(ctx, convoId, sender, body, groupName, hasImage, ownerServiceId, msgId, mediaRef, trace)
+         }
+     }
+ 
+@@ -511,7 +522,8 @@
+      */
+     private fun postNotification(ctx: android.content.Context, convoId: String, sender: String, body: String,
+                                  groupName: String, hasImage: Boolean, ownerServiceId: String, msgId: String,
+-                                 mediaRef: NotificationImages.Ref?) {
++                                 mediaRef: NotificationImages.Ref?, trace: NotificationHistory.Trace?) {
++        trace?.mark(Outcome.ANDROID_PENDING)
+         // PebbleOS renders images attached to Android notifications, so a
+         // picture message must carry its picture — otherwise our notification
+         // shows "[Image]" where a Pebble-native one shows the photo, and the
+@@ -550,7 +562,7 @@
+                 } else {
+                     LogStore.i(TAG, "Notification image ready in ${took}ms (${pic.width}x${pic.height}) for $msgId")
+                 }
+-                Notifier.postNewMessage(ctx, convoId, sender, body, ownerServiceId, msgId, groupName, pic)
++                Notifier.postNewMessage(ctx, convoId, sender, body, ownerServiceId, msgId, groupName, pic, trace)
+                 mediaRefs.remove(msgId)
+             }
+         } else if (LinkPictures.has(body)) {
+@@ -572,10 +584,10 @@
+                 val took = System.currentTimeMillis() - t0
+                 if (pic == null) LogStore.i(TAG, "Link picture unavailable (${took}ms) for $msgId: posting text-only")
+                 else LogStore.i(TAG, "Link picture ready in ${took}ms (${pic.width}x${pic.height}) for $msgId")
+-                Notifier.postNewMessage(ctx, convoId, sender, body, ownerServiceId, msgId, groupName, pic)
++                Notifier.postNewMessage(ctx, convoId, sender, body, ownerServiceId, msgId, groupName, pic, trace)
+             }
+         } else {
+-            Notifier.postNewMessage(ctx, convoId, sender, body, ownerServiceId, msgId, groupName)
++            Notifier.postNewMessage(ctx, convoId, sender, body, ownerServiceId, msgId, groupName, trace = trace)
+         }
+     }
+ 
+@@ -592,7 +604,8 @@
+      */
+     private fun offerCard(ctx: android.content.Context, convoId: String, sender: String, body: String,
+                           groupName: String, hasImage: Boolean, ownerServiceId: String, msgId: String,
+-                          mediaRef: NotificationImages.Ref?) {
++                          mediaRef: NotificationImages.Ref?, trace: NotificationHistory.Trace?) {
++        trace?.mark(Outcome.WATCH_PENDING)
+         // This may still become a force-open, so the convo's debounced repaint is held
+         // off from now, as forceOpenWatch does (armed before the coroutine; see there),
+         // over the whole exchange. A force-open re-arms it for itself; otherwise only
+@@ -626,15 +639,18 @@
+                 Diag.sinceArrival(arrival, "card", settle = shown), result, MapCard.tokens.get(token)?.app),
+                 worthy = true)
+             when (MapCardRules.actionFor(result)) {
+-                MapCardRules.Action.DONE -> liftQuiet(convoId, quiet)
++                MapCardRules.Action.DONE -> {
++                    trace?.mark(Outcome.DASH_ACCEPTED)
++                    liftQuiet(convoId, quiet)
++                }
+                 MapCardRules.Action.NOTIFY -> {
+                     liftQuiet(convoId, quiet)
+                     LogStore.i(TAG, "Card ${Pii.num(token)} not shown: pebble notification instead")
+-                    postNotification(ctx, convoId, sender, body, groupName, hasImage, ownerServiceId, msgId, mediaRef)
++                    postNotification(ctx, convoId, sender, body, groupName, hasImage, ownerServiceId, msgId, mediaRef, trace)
+                 }
+                 MapCardRules.Action.FORCE_OPEN -> {
+                     LogStore.i(TAG, "Card ${Pii.num(token)}: ${MapCardRules.logWord(result)}, force-open instead")
+-                    forceOpenWatch(convoId, Schema.VIEW_ENHANCED, ownerServiceId)
++                    forceOpenWatch(convoId, Schema.VIEW_ENHANCED, ownerServiceId, trace = trace)
+                 }
+             }
+         }
+@@ -797,8 +813,10 @@
+      */
+     private fun forceOpenWatch(convoId: String, openView: Int = Schema.VIEW_CHAT,
+                                ownerServiceId: String = Mirror.activeServiceId,
+-                               openMsgId: String? = null, fromCard: Boolean = false) {
++                               openMsgId: String? = null, fromCard: Boolean = false,
++                               trace: NotificationHistory.Trace? = null) {
+         val ctx = Mirror.appContext ?: return
++        trace?.mark(Outcome.WATCH_PENDING)
+         // Another chat taking the screen ends a "back to the map" return (MapCard).
+         MapCard.onForceOpen(convoId)
+         // Arm the repaint suppression BEFORE launching the coroutine, so a repaint
+@@ -811,6 +829,7 @@
+             else { forceOpenAgain[convoId] = ForceOpenAgain(openView, openMsgId); true }
+         }
+         if (rides) {
++            trace?.mark(Outcome.WATCH_COALESCED)
+             LogStore.i(TAG, "forceOpenWatch: one for convo $convoId is under way; this one rides on it (view=$openView)")
+             Diag.event("forward", "svc" to ownerServiceId, "via" to "coalesced",
+                 "ms" to Diag.sinceArrival(convoId, "coalesced"), worthy = true)
+@@ -824,7 +843,7 @@
+                     var view = openView
+                     var msgId = openMsgId
+                     var closes = Mirror.watchCloses
+-                    forceOpenSequence(ctx, convoId, view, ownerServiceId, msgId, closes, fromCard)
++                    forceOpenSequence(ctx, convoId, view, ownerServiceId, msgId, closes, fromCard, trace)
+                     while (true) {
+                         // Force-opens for this chat that came while that ran: one more
+                         // pass for all of them, then done. Checked and released under
+@@ -857,6 +876,7 @@
+                     }
+                 }
+             } catch (e: Exception) {
++                trace?.mark(Outcome.WATCH_ERROR)
+                 LogStore.e(TAG, "forceOpenWatch failed", e)
+                 Diag.event("forward", "svc" to ownerServiceId, "via" to "ian", "ok" to false,
+                     "err" to e.javaClass.simpleName, worthy = true)
+@@ -874,7 +894,7 @@
+     /** One force-open: launch the watchapp (if closed), then the service's IAN sequence. */
+     private suspend fun forceOpenSequence(ctx: android.content.Context, convoId: String, openView: Int,
+                                           ownerServiceId: String, openMsgId: String?, closesAtLaunch: Int,
+-                                          fromCard: Boolean = false) {
++                                          fromCard: Boolean = false, trace: NotificationHistory.Trace? = null) {
+         // A card's tap: the reviewer tells it from a force-open for a new message.
+         val from = if (fromCard) arrayOf<Pair<String, Any?>>("from" to "card") else emptyArray()
+         val sender = Mirror.sender(ctx)
+@@ -890,6 +910,7 @@
+         // there is nothing to wait for or push: say so and stop. The message is in
+         // the store; the watch gets it the next time the watchapp opens.
+         if (launched?.isEmpty() == true && !wasOpen) {
++            trace?.mark(Outcome.WATCH_DISCONNECTED)
+             LogStore.w(TAG, "forceOpenWatch: no watch connected, convo $convoId not opened (view=$openView, owner=$ownerServiceId)")
+             Diag.event("forward", "svc" to ownerServiceId, "via" to "ian",
+                 "ms" to Diag.sinceArrival(convoId, "ian"), "launched" to launched.toString(),
+@@ -903,7 +924,12 @@
+         // to the owner, refresh that account's list + rail, then push the
+         // enhanced frame carrying the convo's row index (KEY_PN_ROW).
+         val svc = PebbleListenerService.instance
+-        svc?.pushForceOpen(convoId, openView, ownerServiceId, openMsgId, closesAtLaunch, threadFirst = sameChat)
++        if (svc == null) {
++            trace?.mark(Outcome.WATCH_UNAVAILABLE)
++        } else {
++            trace?.mark(Outcome.WATCH_REQUESTED)
++            svc.pushForceOpen(convoId, openView, ownerServiceId, openMsgId, closesAtLaunch, threadFirst = sameChat, trace = trace)
++        }
+         Diag.event("forward", "svc" to ownerServiceId, "via" to "ian",
+             "ms" to Diag.sinceArrival(convoId, "ian"), "launched" to launched.toString(),
+             "wasOpen" to wasOpen, "ok" to (svc != null), *from, worthy = true)
+diff --git a/app/src/main/java/com/dano/mirrormsg/DiscordService.kt b/app/src/main/java/com/dano/mirrormsg/DiscordService.kt
+--- a/app/src/main/java/com/dano/mirrormsg/DiscordService.kt
++++ b/app/src/main/java/com/dano/mirrormsg/DiscordService.kt
+@@ -520,6 +520,12 @@
+         private val lock = Any()
+         @Volatile private var dcBridge: DcBridge? = null
+ 
++        fun gatewayStatusForHistory(): String = try {
++            dcBridge?.connectStatus() ?: "OFFLINE"
++        } catch (_: Exception) {
++            "UNKNOWN"
++        }
++
+         /**
+          * The single shared bridge — its gateway session lives process-wide so login
+          * and the live pipeline share one connection. Created idle; Start(token)
+diff --git a/app/src/main/java/com/dano/mirrormsg/MainActivity.kt b/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
+--- a/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
++++ b/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
+@@ -1858,6 +1858,9 @@
+         if (!permissionsFirst) buildPermissionsSection(other, p, checks)
+         sectionLabel(other, p, "Diagnostics")
+         other.addView(card(p).apply {
++            addView(ui.destination("Notification history", "Recent alert delivery and skipped alerts",
++                ui.badge(R.drawable.mm_file_text)) { showNotificationHistory() })
++            addDivider(this, p)
+             addView(ui.destination("View logs", "Connection and watch activity",
+                 ui.badge(R.drawable.mm_file_text)) {
+                 startActivity(Intent(this@MainActivity, LogViewerActivity::class.java))
+@@ -1865,6 +1868,49 @@
+         })
+     }
+ 
++    private fun showNotificationHistory() {
++        val enabled = NotificationHistory.isEnabled(this)
++        val history = NotificationHistory.entries(this)
++        val dateFormat = android.text.format.DateFormat.getTimeFormat(this)
++        val gateway = when (DiscordService.gatewayStatusForHistory()) {
++            "READY" -> "Ready"
++            "CONNECTING" -> "Connecting"
++            "OFFLINE" -> "Offline"
++            else -> "Unknown"
++        }
++        val body = buildString {
++            appendLine("Recording is ${if (enabled) "on" else "off"}.")
++            appendLine("Built-in Discord gateway reports $gateway.")
++            appendLine("Times and outcomes are stored on this phone. Message text and senders are excluded.")
++            if (history.isEmpty()) {
++                appendLine()
++                append(if (enabled) "Waiting for incoming messages." else "Start recording to capture the next incoming message.")
++            } else {
++                for (entry in history) {
++                    appendLine()
++                    append(dateFormat.format(java.util.Date(entry.timeMillis)))
++                    append(" · ")
++                    appendLine(entry.network)
++                    appendLine(entry.outcome.summary)
++                }
++            }
++        }.trimEnd()
++        val dialog = android.app.AlertDialog.Builder(this)
++            .setTitle("Notification history")
++            .setMessage(body)
++            .setPositiveButton(if (enabled) "Stop recording" else "Start recording") { _, _ ->
++                NotificationHistory.setEnabled(this, !enabled)
++                showNotificationHistory()
++            }
++            .setNeutralButton("Refresh") { _, _ -> showNotificationHistory() }
++            .setNegativeButton("Close", null)
++            .create()
++        dialog.setOnShowListener {
++            dialog.findViewById<TextView>(android.R.id.message)?.setTextIsSelectable(true)
++        }
++        dialog.show()
++    }
++
+     /** Styled "can't turn this on, its twin is active" notice (matches our dialogs). */
+     private fun showConflictBlock(p: Palette, attempted: String, active: String) {
+         val dlg = Dialog(this)
+diff --git a/app/src/main/java/com/dano/mirrormsg/Notifier.kt b/app/src/main/java/com/dano/mirrormsg/Notifier.kt
+--- a/app/src/main/java/com/dano/mirrormsg/Notifier.kt
++++ b/app/src/main/java/com/dano/mirrormsg/Notifier.kt
+@@ -195,7 +195,7 @@
+ 
+     fun postNewMessage(ctx: Context, convoId: String, sender: String, body: String,
+                        ownerServiceId: String, messageId: String = "", groupName: String = "",
+-                       picture: android.graphics.Bitmap? = null) {
++                       picture: android.graphics.Bitmap? = null, trace: NotificationHistory.Trace? = null) {
+         ensureChannel(ctx)
+         val whenMs = System.currentTimeMillis()
+ 
+@@ -347,7 +347,28 @@
+             else n.extras.putCharSequence(Notification.EXTRA_BIG_TEXT, bodyOut)
+         }
+         val mgr = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+-        mgr.notify(notifIdFor(convoId), n)
++        val outcome = if (trace != null) {
++            val importance = mgr.getNotificationChannel(CHANNEL_ID)?.importance
++            when {
++                !mgr.areNotificationsEnabled() -> NotificationHistory.Outcome.ANDROID_APP_BLOCKED
++                importance == NotificationManager.IMPORTANCE_NONE -> NotificationHistory.Outcome.ANDROID_CHANNEL_BLOCKED
++                importance != null && importance in 1 until NotificationManager.IMPORTANCE_DEFAULT ->
++                    NotificationHistory.Outcome.ANDROID_CHANNEL_QUIET
++                else -> NotificationHistory.Outcome.ANDROID_POSTED
++            }
++        } else null
++        try {
++            mgr.notify(notifIdFor(convoId), n)
++        } catch (e: Exception) {
++            val failure = when (outcome) {
++                NotificationHistory.Outcome.ANDROID_APP_BLOCKED -> NotificationHistory.Outcome.ANDROID_APP_BLOCKED
++                NotificationHistory.Outcome.ANDROID_CHANNEL_BLOCKED -> NotificationHistory.Outcome.ANDROID_CHANNEL_BLOCKED
++                else -> NotificationHistory.Outcome.ANDROID_ERROR
++            }
++            trace?.mark(failure)
++            throw e
++        }
++        if (outcome != null) trace?.mark(outcome)
+         // Diagnostic logs (test builds): the Pebble app mirrors this to the watch.
+         Diag.event("forward", "svc" to ownerServiceId, "via" to "notification",
+             "ms" to Diag.sinceArrival(convoId, "notification"), "pic" to (picture != null), worthy = true)
+diff --git a/app/src/main/java/com/dano/mirrormsg/PebbleListenerService.kt b/app/src/main/java/com/dano/mirrormsg/PebbleListenerService.kt
+--- a/app/src/main/java/com/dano/mirrormsg/PebbleListenerService.kt
++++ b/app/src/main/java/com/dano/mirrormsg/PebbleListenerService.kt
+@@ -563,7 +563,8 @@
+     }
+ 
+     suspend fun pushThreadUpdate(convoId: String, openView: Int = Schema.VIEW_CHAT, pnRow: Int = -1, reactionOnly: Boolean = false,
+-                                 openMsgId: String? = null, ownerServiceId: String = Mirror.activeServiceId) {
++                                 openMsgId: String? = null, ownerServiceId: String = Mirror.activeServiceId,
++                                 trace: NotificationHistory.Trace? = null) {
+         try {
+             // Taken before the load: a message stored in between makes the next
+             // comparison see a change and send again, never miss one.
+@@ -588,6 +589,7 @@
+                 else Diag.event("forward", "via" to "thread", "ok" to false, "err" to "NotSent")
+             }
+         } catch (e: Exception) {
++            trace?.mark(NotificationHistory.Outcome.WATCH_ERROR)
+             LogStore.e(TAG, "pushThreadUpdate failed", e)
+             Diag.event("forward", "via" to "thread", "ok" to false, "err" to e.javaClass.simpleName)
+         }
+@@ -677,13 +679,15 @@
+      * Beeper image is served by Beeper instead of by whatever account was active.
+      */
+     suspend fun pushForceOpen(convoId: String, openView: Int, ownerServiceId: String, openMsgId: String? = null,
+-                              closesAtLaunch: Int = Mirror.watchCloses, threadFirst: Boolean = false) {
++                              closesAtLaunch: Int = Mirror.watchCloses, threadFirst: Boolean = false,
++                              trace: NotificationHistory.Trace? = null) {
+         try {
+             // The app this force-open launched has closed since (closesAtLaunch is the
+             // close count when the launch was asked for): nothing more goes to it. A
+             // launch the watch hasn't reported yet isn't a close, so that still sends.
+             fun closedSince() = Mirror.watchCloses != closesAtLaunch && !Mirror.watchAppOpen
+             if (closedSince()) {
++                trace?.mark(NotificationHistory.Outcome.WATCH_CLOSED)
+                 LogStore.i(TAG, "pushForceOpen: watchapp closed since the launch; nothing sent (convo $convoId)")
+                 return
+             }
+@@ -698,7 +702,7 @@
+                 val cur = Mirror.activeService()
+                 val row = Mirror.convoOrder.indexOf(convoId)
+                 if (cur != null && row >= 0 && Mirror.navStack.toList() == cur.forceOpenNavContext(convoId)) {
+-                    pushThreadUpdate(convoId, openView, row, openMsgId = openMsgId, ownerServiceId = ownerServiceId)
++                    pushThreadUpdate(convoId, openView, row, openMsgId = openMsgId, ownerServiceId = ownerServiceId, trace = trace)
+                     pushDraft(convoId)
+                     LogStore.i(TAG, "pushForceOpen: thread first for convo $convoId (open in it, abs=$row view=$openView); list follows as a live refresh")
+                     requestLiveListRefresh()
+@@ -718,6 +722,7 @@
+             //    target's page directly instead of page 0 then jumping.
+             val svc = Mirror.activeService()
+             if (svc == null) {
++                trace?.mark(NotificationHistory.Outcome.WATCH_UNAVAILABLE)
+                 LogStore.w(TAG, "pushForceOpen: no active service")
+                 return
+             }
+@@ -767,6 +772,7 @@
+             }
+             val json: String = checkNotNull(got)
+             if (closedSince()) {
++                trace?.mark(NotificationHistory.Outcome.WATCH_CLOSED)
+                 LogStore.i(TAG, "pushForceOpen: watchapp closed since the launch; list and thread not sent (convo $convoId)")
+                 return
+             }
+@@ -774,8 +780,10 @@
+             // 3) Resolve the convo's ABSOLUTE row. The span protocol addresses the
+             // watch with absolute indices throughout.
+             val abs = Mirror.convoOrder.indexOf(convoId)
+-            if (abs < 0)
++            if (abs < 0) {
++                trace?.mark(NotificationHistory.Outcome.WATCH_CHAT_MISSING)
+                 LogStore.w(TAG, "pushForceOpen: convo $convoId not in owner's list (row=-1); s_open_row not set")
++            }
+             // Fresh push => span from the top (frame-0 abs 0); the watch opens the
+             // target via the ABSOLUTE KEY_PN_ROW, not a window position.
+             streamConvoSpan(json, 0, total)
+@@ -785,14 +793,16 @@
+             Mirror.forceListsSent.incrementAndGet()
+             val pnRow = abs                                   // absolute convo row
+             if (closedSince()) {
++                trace?.mark(NotificationHistory.Outcome.WATCH_CLOSED)
+                 LogStore.i(TAG, "pushForceOpen: watchapp closed since the launch; thread not sent (convo $convoId)")
+                 return
+             }
+             // 4) Push the enhanced frame with the resolved row index.
+-            pushThreadUpdate(convoId, openView, pnRow, openMsgId = openMsgId, ownerServiceId = ownerServiceId)
++            pushThreadUpdate(convoId, openView, pnRow, openMsgId = openMsgId, ownerServiceId = ownerServiceId, trace = trace)
+             pushDraft(convoId)   // the chat's draft, if it has one, in its bar
+             LogStore.i(TAG, "pushForceOpen: convo $convoId owner=$ownerServiceId abs=$abs pnRow=$pnRow view=$openView")
+         } catch (e: Exception) {
++            trace?.mark(NotificationHistory.Outcome.WATCH_ERROR)
+             LogStore.e(TAG, "pushForceOpen failed", e)
+         }
+     }
+diff --git a/combined-go/discordbridge/bridge_discord.go b/combined-go/discordbridge/bridge_discord.go
+--- a/combined-go/discordbridge/bridge_discord.go
++++ b/combined-go/discordbridge/bridge_discord.go
+@@ -137,6 +137,7 @@
+ 	ReplyTo           *outReplyTo    `json:"replyTo,omitempty"`
+ 	GroupName         string         `json:"groupName,omitempty"`
+ 	Silent            bool           `json:"silent,omitempty"`
++	DirectMessage     bool           `json:"directMessage,omitempty"`
+ }
+ type outMsgs struct {
+ 	Messages []outMsg `json:"messages"`
+@@ -2071,6 +2072,7 @@
+ 
+ 	// Silent when the user's Discord settings say so (muted guild/channel, "nothing",
+ 	// or "only mentions" without a mention) — the phone still stores it, just no alert.
++	om.DirectMessage = gid == ""
+ 	om.Silent = b.silentFor(m)
+ 	return om
+ }
