@@ -1,0 +1,176 @@
+diff --git a/app/src/main/java/com/dano/mirrormsg/WatchFavoritesReorder.kt b/app/src/main/java/com/dano/mirrormsg/WatchFavoritesReorder.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/dano/mirrormsg/WatchFavoritesReorder.kt
+@@ -0,0 +1,123 @@
++package com.dano.mirrormsg
++
++import android.app.Activity
++import android.app.AlertDialog
++import android.graphics.Color
++import android.text.TextUtils
++import android.view.Gravity
++import android.view.ViewGroup
++import android.widget.Button
++import android.widget.LinearLayout
++import android.widget.TextView
++import androidx.recyclerview.widget.ItemTouchHelper
++import androidx.recyclerview.widget.LinearLayoutManager
++import androidx.recyclerview.widget.RecyclerView
++
++/** Edits a draft order until Save commits it. */
++internal class WatchFavoritesReorder(
++    private val host: Activity,
++    private val ui: HomeViews,
++    pinned: List<CamChats.Chat>,
++    private val appName: (String) -> String,
++) {
++    private val ordered = pinned.toMutableList()
++    private val rows = Rows()
++    private val drag = ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
++        ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0
++    ) {
++        override fun isLongPressDragEnabled() = false
++        override fun onSwiped(holder: RecyclerView.ViewHolder, direction: Int) = Unit
++
++        override fun onMove(
++            recyclerView: RecyclerView, source: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder,
++        ): Boolean = move(source.bindingAdapterPosition, target.bindingAdapterPosition)
++    })
++
++    fun show(onSave: (List<String>) -> Unit, onCancel: () -> Unit) {
++        val body = ui.column().apply { setPadding(ui.dp(20), ui.dp(8), ui.dp(20), 0) }
++        body.addView(ui.label("Hold and drag a handle, or tap it to choose a position.", 14, ui.muted))
++        val list = RecyclerView(host).apply {
++            layoutManager = LinearLayoutManager(host)
++            adapter = rows
++            clipToPadding = false
++            setPadding(0, ui.dp(8), 0, ui.dp(4))
++        }
++        val height = minOf(ui.dp(62) * ordered.size + ui.dp(12), host.resources.displayMetrics.heightPixels / 2)
++        body.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height))
++        drag.attachToRecyclerView(list)
++        AlertDialog.Builder(host).setTitle("Reorder favorites")
++            .setView(body)
++            .setPositiveButton("Save") { _, _ -> onSave(ordered.map { it.key }) }
++            .setNegativeButton("Cancel") { _, _ -> onCancel() }
++            .setOnCancelListener { onCancel() }
++            .show()
++    }
++
++    private fun move(from: Int, to: Int): Boolean {
++        if (from !in ordered.indices || to !in ordered.indices || from == to) return false
++        ordered.add(to, ordered.removeAt(from))
++        rows.notifyItemMoved(from, to)
++        return true
++    }
++
++    private fun choosePosition(from: Int, name: String) {
++        if (from !in ordered.indices) return
++        val positions = ordered.indices.filter { it != from }
++        AlertDialog.Builder(host).setTitle("Move $name to position")
++            .setItems(positions.map { position -> "${position + 1} · ${ordered[position].name}" }.toTypedArray()) { _, index ->
++                move(from, positions[index])
++            }.setNegativeButton("Cancel", null).show()
++    }
++
++    private class Row(
++        view: LinearLayout, val name: TextView, val network: TextView, val handle: Button,
++    ) : RecyclerView.ViewHolder(view)
++
++    private inner class Rows : RecyclerView.Adapter<Row>() {
++        override fun getItemCount() = ordered.size
++
++        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Row {
++            val row = ui.row().apply {
++                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(62))
++            }
++            val labels = ui.column().apply { setPadding(0, 0, ui.dp(8), 0) }
++            val name = ui.label("", 16, ui.text, true).apply {
++                isSingleLine = true
++                ellipsize = TextUtils.TruncateAt.END
++            }
++            val network = ui.label("", 13, ui.muted)
++            labels.addView(name)
++            labels.addView(network)
++            row.addView(labels, ui.space())
++            val handle = Button(host).apply {
++                text = "≡"
++                textSize = 24f
++                setTextColor(ui.accent)
++                setBackgroundColor(Color.TRANSPARENT)
++                gravity = Gravity.CENTER
++                setPadding(0, 0, 0, 0)
++                minimumWidth = 0
++                minimumHeight = 0
++            }
++            row.addView(handle, ui.box(48))
++            return Row(row, name, network, handle)
++        }
++
++        override fun onBindViewHolder(holder: Row, position: Int) {
++            val chat = ordered[position]
++            holder.name.text = chat.name
++            holder.network.text = appName(chat.serviceId)
++            holder.handle.contentDescription = "Move ${chat.name}"
++            holder.handle.setOnClickListener {
++                choosePosition(holder.bindingAdapterPosition, chat.name)
++            }
++            holder.handle.setOnLongClickListener {
++                if (holder.bindingAdapterPosition == RecyclerView.NO_POSITION) false
++                else {
++                    drag.startDrag(holder)
++                    true
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/dano/mirrormsg/MainActivity.kt b/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
+--- a/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
++++ b/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
+@@ -896,6 +896,12 @@
+                 }
+             }
+             .setNegativeButton("Done", null)
++        if (pinned.size > 1) dialog.setNeutralButton("Reorder") { _, _ ->
++            WatchFavoritesReorder(this, ui, pinned) { picker.appName(it) }.show(onSave = { keys ->
++                if (WatchFavorites.reorder(this, keys)) PebbleListenerService.instance?.refreshWatchFavorites()
++                showWatchFavorites()
++            }, onCancel = { showWatchFavorites() })
++        }
+         if (pinned.isEmpty()) dialog.setMessage("Pin a chat to show Favorites in your Pebble’s account switcher.")
+         else dialog.setItems(pinned.map { "${it.name} · ${picker.appName(it.serviceId)}" }.toTypedArray()) { _, index ->
+             val chat = pinned[index]
+diff --git a/app/src/main/java/com/dano/mirrormsg/WatchFavorites.kt b/app/src/main/java/com/dano/mirrormsg/WatchFavorites.kt
+--- a/app/src/main/java/com/dano/mirrormsg/WatchFavorites.kt
++++ b/app/src/main/java/com/dano/mirrormsg/WatchFavorites.kt
+@@ -49,6 +49,17 @@
+         save(ctx, pins(ctx).filterNot { it.chat.key == chat.key })
+     }
+ 
++    @Synchronized
++    fun reorder(ctx: Context, keys: List<String>): Boolean {
++        val current = pins(ctx)
++        val ranks = keys.withIndex().associate { it.value to it.index }
++        // Pins added during editing keep their relative order after the edited pins.
++        val next = current.sortedBy { ranks[it.chat.key] ?: Int.MAX_VALUE }
++        if (next == current) return false
++        save(ctx, next)
++        return true
++    }
++
+     private fun save(ctx: Context, pins: List<Pin>) {
+         val rows = JSONArray()
+         for ((chat, account) in pins) {
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -115,6 +115,7 @@
+     implementation(libs.material)
+     implementation(libs.androidx.activity)
+     implementation(libs.androidx.constraintlayout)
++    implementation("androidx.recyclerview:recyclerview:1.4.0")
+     // The Feedback screen (feedback/, with mirrorapps-kit): test builds only.
+     // Release builds get none of it: no Compose, no microphone permission.
+     debugImplementation(project(":feedback"))
