@@ -1,0 +1,700 @@
+diff --git a/app/src/main/java/com/dano/mirrormsg/Mirror.kt b/app/src/main/java/com/dano/mirrormsg/Mirror.kt
+--- a/app/src/main/java/com/dano/mirrormsg/Mirror.kt
++++ b/app/src/main/java/com/dano/mirrormsg/Mirror.kt
+@@ -303,7 +303,11 @@
+ 
+     fun switcherEntries(ctx: Context): List<SwitcherEntry> {
+         val entries = ArrayList<SwitcherEntry>()
+-        for (svc in ServiceRegistry.loggedIn(ctx)) {
++        val connected = ServiceRegistry.loggedIn(ctx)
++        if (WatchFavorites.hasAvailable(ctx, connected)) {
++            entries.add(SwitcherEntry(WatchFavoritesService.displayName, WatchFavorites.SERVICE_ID, 0))
++        }
++        for (svc in connected) {
+             // Rail labels are shortened for the narrow watch switcher, independent of
+             // svc.displayName (which the Network tab + notifications keep in full).
+             val railLabel = when (svc.id) {
+diff --git a/app/src/main/java/com/dano/mirrormsg/MainActivity.kt b/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
+--- a/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
++++ b/app/src/main/java/com/dano/mirrormsg/MainActivity.kt
+@@ -878,6 +878,39 @@
+             if (expanded) expandedSettings.add(key) else expandedSettings.remove(key)
+         }, open)
+ 
++    private fun showWatchFavorites() {
++        val pinned = WatchFavorites.load(this)
++        val picker = RecentChatPicker(this, ui)
++        val dialog = android.app.AlertDialog.Builder(this)
++            .setTitle("Watch favorites")
++            .setPositiveButton("Pin a chat") { _, _ ->
++                val keys = WatchFavorites.availableKeys(this)
++                picker.pick(exclude = { it.key in keys },
++                    emptyMessage = "No unpinned recent chats in this app.") { chat ->
++                    if (WatchFavorites.pin(this, chat)) {
++                        PebbleListenerService.instance?.refreshWatchFavorites()
++                        showWatchFavorites()
++                    } else {
++                        android.widget.Toast.makeText(this, "Couldn’t pin this chat. Check the connection or unpin a chat and try again.", android.widget.Toast.LENGTH_SHORT).show()
++                    }
++                }
++            }
++            .setNegativeButton("Done", null)
++        if (pinned.isEmpty()) dialog.setMessage("Pin a chat to show Favorites in your Pebble’s account switcher.")
++        else dialog.setItems(pinned.map { "${it.name} · ${picker.appName(it.serviceId)}" }.toTypedArray()) { _, index ->
++            val chat = pinned[index]
++            android.app.AlertDialog.Builder(this).setTitle("Unpin ${chat.name}?")
++                .setPositiveButton("Unpin") { _, _ ->
++                    WatchFavorites.unpin(this, chat)
++                    PebbleListenerService.instance?.refreshWatchFavorites()
++                    showWatchFavorites()
++                }
++                .setNegativeButton("Cancel") { _, _ -> showWatchFavorites() }
++                .show()
++        }
++        dialog.show()
++    }
++
+     private fun buildSettingsTab(c: LinearLayout, media: LinearLayout, p: Palette) {
+         sectionLabel(c, p, "Messages", first = true)
+         val messages = card(p)
+@@ -925,6 +958,9 @@
+             Mirror.setWatchCalls(this, on)
+             if (on) requestCallPermissions()
+         }
++        addDivider(messages, p)
++        messages.addView(ui.destination("Watch favorites", "Pin chats from connected apps",
++            ui.badge(R.drawable.mm_message_square_text)) { showWatchFavorites() })
+         c.addView(messages)
+         sectionLabel(c, p, "Watch display")
+         val display = card(p)
+diff --git a/app/src/main/java/com/dano/mirrormsg/PebbleListenerService.kt b/app/src/main/java/com/dano/mirrormsg/PebbleListenerService.kt
+--- a/app/src/main/java/com/dano/mirrormsg/PebbleListenerService.kt
++++ b/app/src/main/java/com/dano/mirrormsg/PebbleListenerService.kt
+@@ -307,7 +307,10 @@
+                     }
+                     // The watch shows the active account's list only: a convo of another
+                     // account can't have moved it. Unknown owner: refresh, as before.
+-                    if (ownerServiceId != null && ownerServiceId != Mirror.activeServiceId) {
++                    val active = Mirror.activeServiceId
++                    val listedInFavorites = active == WatchFavorites.SERVICE_ID && ownerServiceId != null &&
++                        WatchFavorites.contains(svc, ownerServiceId, convoId)
++                    if (ownerServiceId != null && ownerServiceId != active && !listedInFavorites) {
+                         LogStore.i(TAG, "Live list refresh skipped: convo $convoId is not the active account's")
+                         return@launch
+                     }
+@@ -680,7 +683,9 @@
+      */
+     suspend fun pushForceOpen(convoId: String, openView: Int, ownerServiceId: String, openMsgId: String? = null,
+                               closesAtLaunch: Int = Mirror.watchCloses, threadFirst: Boolean = false,
+-                              trace: NotificationHistory.Trace? = null) {
++                              trace: NotificationHistory.Trace? = null, favorite: CamChats.Chat? = null) {
++        val visit = if (favorite != null) favoriteVisit.get() else null
++        if (favorite != null && (visit?.chat?.key != favorite.key || Mirror.activeServiceId != WatchFavorites.SERVICE_ID)) return
+         try {
+             // The app this force-open launched has closed since (closesAtLaunch is the
+             // close count when the launch was asked for): nothing more goes to it. A
+@@ -716,6 +721,10 @@
+                 Mirror.activeDiscordGuild = ""   // ...and Discord's base (DMs) context
+                 LogStore.i(TAG, "pushForceOpen: active account -> $ownerServiceId (was different)")
+             }
++            if (favorite != null) {
++                Mirror.currentOpenConvoId = convoId
++                Mirror.currentOpenRoute = WatchFavorites.simRoute(favorite)
++            }
+             // 2) Refresh that account's list, but stream the PAGE that contains the
+             //    target so the watch syncs to it (KEY_CONVO_PAGE) and KEY_PN_ROW can
+             //    stay page-relative. Inline (not repushConversations) so we stream the
+@@ -770,7 +779,9 @@
+                 if (isRoot && Mirror.convoCacheKey() == pinnedKey)
+                     Mirror.putCachedConvoJson(fresh, pinnedKey)
+             }
+-            val json: String = checkNotNull(got)
++            val fetched = checkNotNull(got)
++            val json = if (favorite == null) fetched else WatchFavorites.includeChat(fetched, favorite, CONVO_CAP)
++            if (visit != null && (favoriteVisit.get() !== visit || Mirror.activeServiceId != ownerServiceId)) return
+             if (closedSince()) {
+                 trace?.mark(NotificationHistory.Outcome.WATCH_CLOSED)
+                 LogStore.i(TAG, "pushForceOpen: watchapp closed since the launch; list and thread not sent (convo $convoId)")
+@@ -792,6 +803,10 @@
+             // KEY_PN_ROW points at.
+             Mirror.forceListsSent.incrementAndGet()
+             val pnRow = abs                                   // absolute convo row
++            if (visit != null) {
++                if (favoriteVisit.get() !== visit || Mirror.activeServiceId != ownerServiceId) return
++                Mirror.currentOpenRoute = Mirror.simRoutes.getOrNull(pnRow) ?: Mirror.currentOpenRoute
++            }
+             if (closedSince()) {
+                 trace?.mark(NotificationHistory.Outcome.WATCH_CLOSED)
+                 LogStore.i(TAG, "pushForceOpen: watchapp closed since the launch; thread not sent (convo $convoId)")
+@@ -804,6 +819,9 @@
+         } catch (e: Exception) {
+             trace?.mark(NotificationHistory.Outcome.WATCH_ERROR)
+             LogStore.e(TAG, "pushForceOpen failed", e)
++            if (visit != null && favoriteVisit.get() === visit && restoreFavorites(convoId)) {
++                repushConversations()
++            }
+         }
+     }
+ 
+@@ -1031,6 +1049,7 @@
+         // as a list level.
+         val reqNewChat = (data[Schema.KEY_REQ_NEWCHAT] as? PebbleDictionaryItem.Int32)?.value
+         if (reqNewChat != null) {
++            favoriteVisit.set(null)
+             LogStore.i(TAG, "Watch: New chat on switcher entry ${Pii.num(reqNewChat)}")
+             scope.launch { startPeople(reqNewChat) }
+             return ReceiveResult.Ack
+@@ -1049,6 +1068,7 @@
+                 (entry.serviceId != Mirror.activeServiceId ||
+                     entry.folderId != Mirror.activeTgFolder ||
+                     entry.guildId != Mirror.activeDiscordGuild)) {
++                favoriteVisit.set(null)
+                 LogStore.i(TAG, "Watch switched account -> [${Pii.name(entry.label.trim())}] (idx $reqService svc=${entry.serviceId} folder=${entry.folderId} guild=${entry.guildId})")
+                 Mirror.activeServiceId = entry.serviceId
+                 Mirror.activeTgFolder = entry.folderId
+@@ -1331,6 +1351,7 @@
+             forgetReactsSent()
+             // A chat opened from a message card on a map app: Back brings that app back.
+             MapCard.onThreadClosed(applicationContext, closedConvoId)
++            if (restoreFavorites(closedConvoId)) scope.launch { repushConversations() }
+             return ReceiveResult.Ack
+         }
+ 
+@@ -1343,25 +1364,25 @@
+         if (markRow != null) {
+             // ENTER rows (buckets/servers) aren't threads — never mark those.
+             if (Mirror.navKinds.getOrNull(markRow) == 1) return ReceiveResult.Ack
+-            val convoId = Mirror.convoOrder.getOrNull(markRow)
+-            if (convoId != null) {
+-                // The watch shows the ACTIVE account's list, so the convo at this
+-                // index belongs to the active service (same basis openThread uses).
+-                val svc = Mirror.activeService()
+-                if (svc != null && svc.supportsMarkRead) {
+-                    scope.launch {
+-                        try {
+-                            val newestId = MessageStore.newestMessageId(
+-                                this@PebbleListenerService, convoId)
+-                            if (newestId.isEmpty()) return@launch
+-                            val token = "$convoId:$newestId"
+-                            if (token == lastMarkedRead) return@launch  // idempotent skip
+-                            val res = svc.markRead(convoId, newestId)
+-                            lastMarkedRead = token
+-                            LogStore.i(TAG, "Thread-read: markRead($convoId) -> ${Pii.err(res)}")
+-                        } catch (e: Exception) {
+-                            LogStore.e(TAG, "KEY_MARK_THREAD_READ handling failed", e)
+-                        }
++            val listed = Mirror.convoOrder.getOrNull(markRow) ?: return ReceiveResult.Ack
++            val favorite = WatchFavorites.find(this, listed)
++            if (WatchFavorites.isFavoriteRow(listed) && favorite == null) return ReceiveResult.Ack
++            val convoId = favorite?.convoId ?: listed
++            val svc = if (favorite == null) Mirror.activeService()
++                else ServiceRegistry.byId(this, favorite.serviceId)
++            if (svc != null && svc.supportsMarkRead) {
++                scope.launch {
++                    try {
++                        val newestId = MessageStore.newestMessageId(
++                            this@PebbleListenerService, convoId)
++                        if (newestId.isEmpty()) return@launch
++                        val token = "${svc.id}:$convoId:$newestId"
++                        if (token == lastMarkedRead) return@launch  // idempotent skip
++                        val res = svc.markRead(convoId, newestId)
++                        lastMarkedRead = token
++                        LogStore.i(TAG, "Thread-read: markRead($convoId) -> ${Pii.err(res)}")
++                    } catch (e: Exception) {
++                        LogStore.e(TAG, "KEY_MARK_THREAD_READ handling failed", e)
+                     }
+                 }
+             }
+@@ -1377,7 +1398,18 @@
+             if (it > 0) Mirror.msgSpanCount = it
+         }
+         LogStore.i(TAG, "Watch requested thread for row $row")
+-        scope.launch { openThread(row) }
++        if (Mirror.activeServiceId == WatchFavorites.SERVICE_ID) {
++            val chat = Mirror.convoOrder.getOrNull(row)?.let { WatchFavorites.find(this, it) }
++            if (chat == null) {
++                refreshWatchFavorites()
++            } else {
++                val visit = FavoriteVisit(chat, Mirror.watchCloses)
++                favoriteVisit.set(visit)
++                scope.launch { openFavorite(visit) }
++            }
++        } else {
++            scope.launch { openThread(row) }
++        }
+         return ReceiveResult.Ack
+     }
+ 
+@@ -2230,6 +2262,49 @@
+ 
+     // ---- Open thread: store-first, then catch-up ---------------------------
+ 
++    private class FavoriteVisit(val chat: CamChats.Chat, val watchCloses: Int)
++    private val favoriteVisit = java.util.concurrent.atomic.AtomicReference<FavoriteVisit?>()
++
++    private fun restoreFavorites(closedConvoId: String?): Boolean {
++        val visit = favoriteVisit.getAndSet(null) ?: return false
++        if (Mirror.activeServiceId != visit.chat.serviceId || closedConvoId != visit.chat.convoId) return false
++        if (!WatchFavoritesService.isLoggedIn()) return false
++        Mirror.activeServiceId = WatchFavorites.SERVICE_ID
++        Mirror.activeTgFolder = 0
++        Mirror.activeDiscordGuild = ""
++        Mirror.navStack.clear()
++        return true
++    }
++
++    private suspend fun openFavorite(visit: FavoriteVisit) {
++        val chat = visit.chat
++        val service = ServiceRegistry.byId(this, chat.serviceId)
++        if (service?.isLoggedIn() != true || favoriteVisit.get() !== visit) return
++        val convoId = chat.convoId
++        Mirror.backfillExhausted.remove(convoId)
++        val stored = MessageStore.load(this, convoId).length() > 0
++        if (!stored) fetchFavoriteThread(service, convoId)
++        if (favoriteVisit.get() !== visit || Mirror.activeServiceId != WatchFavorites.SERVICE_ID ||
++            Mirror.watchCloses != visit.watchCloses) return
++
++        pushForceOpen(convoId, Schema.VIEW_CHAT, service.id,
++            closesAtLaunch = visit.watchCloses, favorite = chat)
++        if (stored && favoriteVisit.get() === visit && Mirror.currentOpenConvoId == convoId &&
++            Mirror.activeServiceId == service.id && fetchFavoriteThread(service, convoId) > 0 &&
++            favoriteVisit.get() === visit && Mirror.currentOpenConvoId == convoId &&
++            Mirror.activeServiceId == service.id) {
++            pushThreadUpdate(convoId, ownerServiceId = service.id)
++        }
++    }
++
++    private fun fetchFavoriteThread(service: MessagingService, convoId: String): Int = try {
++        val response = JSONObject(service.fetchMessages(convoId, FETCH_COUNT, ""))
++        MessageStore.merge(this, convoId, response.optJSONArray("messages") ?: JSONArray())
++    } catch (e: Exception) {
++        LogStore.w(TAG, "Favorite chat refresh failed on ${service.id}: ${e.javaClass.simpleName}")
++        0
++    }
++
+     private suspend fun openThread(row: Int) {
+         if (People.active()) { openPersonChat(row); return }   // New chat: a person picked
+         // Defensive: if the watch opens an ENTER row (bucket/server), drill instead of
+@@ -2242,6 +2317,7 @@
+         }
+         val convoId = Mirror.convoOrder.getOrNull(row)
+             ?: run { LogStore.w(TAG, "No convo at row $row"); return }
++        if (WatchFavorites.isFavoriteRow(convoId)) return   // a Favorites selection uses openFavorite
+         Mirror.currentOpenConvoId = convoId
+         Mirror.currentOpenRoute = Mirror.simRoutes.getOrNull(row)
+         // Fresh open: clear stale backfill state so exhaustion is re-derived from this
+@@ -5524,6 +5600,17 @@
+      * the empty roster, which makes the watch drop its list and ask to log in).
+      * Any other change re-sends only the rail, so the watch keeps its place.
+      */
++    fun refreshWatchFavorites() {
++        if (!Mirror.watchAppOpen) return
++        if (Mirror.activeServiceId == WatchFavorites.SERVICE_ID && WatchFavoritesService.isLoggedIn()) {
++            scope.launch {
++                if (Mirror.activeServiceId == WatchFavorites.SERVICE_ID) repushConversations()
++            }
++        } else {
++            refreshSwitcher()
++        }
++    }
++
+     fun refreshSwitcher() {
+         scope.launch {
+             try {
+@@ -5868,6 +5955,7 @@
+             Mirror.watchCloses++
+             Mirror.watchAppOpen = false
+             lastSpanSig = null
++            restoreFavorites(Mirror.currentOpenConvoId)
+             // No convo can be open on a closed watchapp. Clearing stops the
+             // debounced live repaint from streaming fresh spans at a dead app
+             // (the flag was previously never cleared, so the last-open convo
+diff --git a/app/src/main/java/com/dano/mirrormsg/ServiceRegistry.kt b/app/src/main/java/com/dano/mirrormsg/ServiceRegistry.kt
+--- a/app/src/main/java/com/dano/mirrormsg/ServiceRegistry.kt
++++ b/app/src/main/java/com/dano/mirrormsg/ServiceRegistry.kt
+@@ -146,7 +146,8 @@
+ 
+     /** Look up a present service by its id, or null. */
+     fun byId(context: Context, id: String): MessagingService? =
+-        available(context).firstOrNull { it.id == id }
++        if (id == WatchFavorites.SERVICE_ID) WatchFavoritesService
++        else available(context).firstOrNull { it.id == id }
+ 
+     /**
+      * Mutual-exclusion check for networks that exist via both a native bridge and
+diff --git a/app/src/main/java/com/dano/mirrormsg/FavoriteTonePicker.kt b/app/src/main/java/com/dano/mirrormsg/FavoriteTonePicker.kt
+--- a/app/src/main/java/com/dano/mirrormsg/FavoriteTonePicker.kt
++++ b/app/src/main/java/com/dano/mirrormsg/FavoriteTonePicker.kt
+@@ -2,17 +2,11 @@
+ 
+ import android.app.Activity
+ import android.app.AlertDialog
+-import android.text.InputType
+ import android.view.View
+-import android.widget.ArrayAdapter
+-import android.widget.EditText
+-import android.widget.ListView
+ import android.widget.RadioButton
+ import android.widget.RadioGroup
+ import android.widget.ScrollView
+ import android.widget.Toast
+-import androidx.core.widget.doAfterTextChanged
+-import kotlin.concurrent.thread
+ 
+ /** Shared by the notification sound page and its expanded tablet setting. */
+ internal class FavoriteTonePicker(private val host: Activity, private val ui: HomeViews) {
+@@ -24,10 +18,7 @@
+         refresh()
+     }
+ 
+-    private fun appName(svc: MessagingService) =
+-        if (svc is BeeperServiceBase) "${svc.displayName} · Beeper" else svc.displayName
+-
+-    private fun appName(id: String) = ServiceRegistry.byId(host, id)?.let { appName(it) } ?: id
++    private fun appName(id: String) = RecentChatPicker(host, ui).appName(id)
+     private fun toneName(id: Int) = if (id == 0) "Default" else Mirror.TONE_NAMES[id]
+ 
+     fun refresh() {
+@@ -123,71 +114,14 @@
+         dialog.show()
+     }
+ 
+-    // Queries can hit a provider or the network. Cancel closes the loading dialog
+-    // and discards the result, even when the adapter is still finishing a request.
+-    private fun <T> load(message: String, query: () -> List<T>, show: (List<T>) -> Unit) {
+-        val wait = AlertDialog.Builder(host).setMessage(message).setNegativeButton("Cancel", null).show()
+-        thread(name = "favorite-chats") {
+-            val rows = try { query() } catch (_: Exception) { emptyList() }
+-            host.runOnUiThread {
+-                if (!host.isDestroyed && !host.isFinishing && wait.isShowing) {
+-                    wait.dismiss()
+-                    show(rows)
+-                }
+-            }
+-        }
+-    }
+-
+     private fun pickChat(index: Int?, draft: List<ToneChat>, picked: (ToneChat) -> Unit) {
+-        val app = host.applicationContext
+-        load("Loading apps…", { ServiceRegistry.loggedIn(app) }) { services ->
+-            val dialog = AlertDialog.Builder(host).setTitle("Choose an app").setNegativeButton("Cancel", null)
+-            if (services.isEmpty()) dialog.setMessage("Connect a messaging app in MirrorMsg first.")
+-            else dialog.setItems(services.map { appName(it) }.toTypedArray()) { _, which ->
+-                val svc = services[which]
+-                load("Loading recent chats…", { CamChats.chatsOf(svc) }) { chats ->
+-                    val favorites = Mirror.favoriteTones
+-                    val available = chats.map { ToneChat(it.serviceId, it.convoId, it.name) }.filter { chat ->
+-                        val owner = favorites.owner(chat.serviceId, chat.convoId)
+-                        (owner == -1 || owner == index) && draft.none { it.key == chat.key }
+-                    }
+-                    showChats(appName(svc), available, picked)
+-                }
+-            }
+-            dialog.show()
+-        }
+-    }
+-
+-    private fun showChats(app: String, chats: List<ToneChat>, picked: (ToneChat) -> Unit) {
+-        val builder = AlertDialog.Builder(host).setTitle(app).setNegativeButton("Cancel", null)
+-        if (chats.isEmpty()) {
+-            builder.setMessage("No unlinked recent chats available. Check the connection or try another app.").show()
+-            return
+-        }
+-        val body = ui.column().apply { setPadding(pad, ui.dp(8), pad, 0) }
+-        val search = EditText(host).apply {
+-            hint = "Search recent chats"
+-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+-            isSingleLine = true
+-        }
+-        body.addView(search)
+-        body.addView(ui.label("For groups, the sound applies to the whole chat.", 13, ui.muted))
+-        val empty = ui.label("No matching chats.", 14, ui.muted)
+-        body.addView(empty)
+-        val list = ListView(host)
+-        body.addView(list)
+-        list.emptyView = empty
+-        var visible = chats
+-        fun filter(query: String) {
+-            visible = chats.filter { People.score(it.name, "", query) > 0 }
+-            list.adapter = ArrayAdapter(host, android.R.layout.simple_list_item_1, visible.map { it.name })
+-        }
+-        filter("")
+-        search.doAfterTextChanged { filter(it.toString()) }
+-        val dialog = builder.setView(body).show()
+-        list.setOnItemClickListener { _, _, position, _ ->
+-            dialog.dismiss()
+-            picked(visible[position])
++        val picker = RecentChatPicker(host, ui)
++        picker.pick(exclude = { chat ->
++            val owner = Mirror.favoriteTones.owner(chat.serviceId, chat.convoId)
++            (owner != -1 && owner != index) || draft.any { it.serviceId == chat.serviceId && it.convoId == chat.convoId }
++        }, emptyMessage = "No unlinked recent chats available. Check the connection or try another app.",
++            detail = "For groups, the sound applies to the whole chat.") {
++            picked(ToneChat(it.serviceId, it.convoId, it.name))
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/dano/mirrormsg/WatchFavorites.kt b/app/src/main/java/com/dano/mirrormsg/WatchFavorites.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/dano/mirrormsg/WatchFavorites.kt
+@@ -0,0 +1,167 @@
++package com.dano.mirrormsg
++
++import android.app.Activity
++import android.content.Context
++import org.json.JSONArray
++import org.json.JSONObject
++
++internal object WatchFavorites {
++    const val SERVICE_ID = "watch_favorites"
++    private const val ROW_PREFIX = "favorite:"
++    private const val LIMIT = 200 // The watch listener's conversation index limit.
++
++    private fun prefs(ctx: Context) = ctx.getSharedPreferences("watch_favorites", Context.MODE_PRIVATE)
++
++    private data class Pin(val chat: CamChats.Chat, val account: String)
++
++    fun load(ctx: Context): List<CamChats.Chat> = pins(ctx).map { it.chat }
++
++    private fun pins(ctx: Context): List<Pin> {
++        val rows = try {
++            JSONArray(prefs(ctx).getString("chats", "[]") ?: "[]")
++        } catch (_: Exception) {
++            JSONArray()
++        }
++        return (0 until rows.length()).mapNotNull { i ->
++            val row = rows.optJSONObject(i) ?: return@mapNotNull null
++            val service = row.optString("service")
++            val id = row.optString("chat")
++            if (service.isEmpty() || id.isEmpty()) null
++            else Pin(CamChats.Chat(service, id, row.optString("name"), row.optString("route")), row.optString("account"))
++        }.distinctBy { it.chat.key }.take(LIMIT)
++    }
++
++    @Synchronized
++    fun pin(ctx: Context, chat: CamChats.Chat): Boolean {
++        val service = ServiceRegistry.byId(ctx, chat.serviceId) ?: return false
++        if (!service.isLoggedIn()) return false
++        val current = pins(ctx)
++        val matching = current.firstOrNull { it.chat.key == chat.key }
++        val account = accountKey(service)
++        if (matching != null && matching.account == account) return true
++        if (matching == null && current.size == LIMIT) return false
++        save(ctx, current.filterNot { it.chat.key == chat.key } + Pin(chat, account))
++        return true
++    }
++
++    @Synchronized
++    fun unpin(ctx: Context, chat: CamChats.Chat) {
++        save(ctx, pins(ctx).filterNot { it.chat.key == chat.key })
++    }
++
++    private fun save(ctx: Context, pins: List<Pin>) {
++        val rows = JSONArray()
++        for ((chat, account) in pins) {
++            rows.put(JSONObject().put("service", chat.serviceId).put("chat", chat.convoId)
++                .put("name", chat.name).put("route", chat.route).put("account", account))
++        }
++        prefs(ctx).edit().putString("chats", rows.toString()).apply()
++        Mirror.dropCachedConvoLists(ctx, SERVICE_ID)
++    }
++
++    private fun accountKey(service: MessagingService): String =
++        service.selfActorKey()?.takeIf { it.isNotBlank() } ?: service.accountLabel().trim()
++
++    private fun matches(pin: Pin, service: MessagingService): Boolean =
++        pin.account.isEmpty() || accountKey(service) == pin.account
++
++    fun hasAvailable(ctx: Context, connected: List<MessagingService>): Boolean {
++        val accounts = connected.associateBy { it.id }
++        return pins(ctx).any { pin -> accounts[pin.chat.serviceId]?.let { matches(pin, it) } == true }
++    }
++
++    fun availableKeys(ctx: Context): Set<String> {
++        val accounts = ServiceRegistry.loggedIn(ctx).associateBy { it.id }
++        return pins(ctx).filter { pin -> accounts[pin.chat.serviceId]?.let { matches(pin, it) } == true }
++            .mapTo(HashSet()) { it.chat.key }
++    }
++
++    fun contains(ctx: Context, serviceId: String, convoId: String): Boolean =
++        load(ctx).any { it.serviceId == serviceId && it.convoId == convoId }
++
++    fun isFavoriteRow(id: String) = id.startsWith(ROW_PREFIX)
++
++    fun find(ctx: Context, key: String): CamChats.Chat? {
++        if (!isFavoriteRow(key)) return null
++        val pin = pins(ctx).firstOrNull { key == rowId(it.chat) } ?: return null
++        val service = ServiceRegistry.byId(ctx, pin.chat.serviceId) ?: return null
++        return pin.chat.takeIf { service.isLoggedIn() && matches(pin, service) }
++    }
++
++    private fun rowId(chat: CamChats.Chat) = ROW_PREFIX + chat.key
++
++    fun listJson(ctx: Context, count: Int): String {
++        val connected = ServiceRegistry.loggedIn(ctx).associateBy { it.id }
++        val rows = JSONArray()
++        for (pin in pins(ctx)) {
++            if (rows.length() >= count) break
++            val chat = pin.chat
++            val service = connected[chat.serviceId] ?: continue
++            if (!matches(pin, service)) continue
++            val row = nativeRow(chat).put("conversationID", rowId(chat))
++            val label = if (service is BeeperServiceBase) "${service.displayName} (Beeper)" else service.displayName
++            val preview = MessageStore.newestSnippet(ctx, chat.convoId)?.text.orEmpty()
++            row.put("latestMessage", JSONObject().put("displayContent", listOf(label, preview)
++                .filter { it.isNotBlank() }.joinToString(" · ")))
++            service.avatarColorFor(chat.convoId)?.let { row.put("avatarHexColor", it) }
++            rows.put(row)
++        }
++        return JSONObject().put("conversations", rows).toString()
++    }
++
++    fun simRoute(chat: CamChats.Chat): Mirror.SimRoute? {
++        if (chat.route.isBlank()) return null
++        val route = try { JSONObject(chat.route) } catch (_: Exception) { return null }
++        return Mirror.SimRoute(route.optString("p", "2"), route.optLong("t", 2L), route.optLong("n", 2L))
++    }
++
++    private fun nativeRow(chat: CamChats.Chat): JSONObject {
++        val row = JSONObject().put("conversationID", chat.convoId).put("name", chat.name)
++        simRoute(chat)?.let {
++            row.put("defaultOutgoingID", it.participantID)
++            row.put("simCard", JSONObject().put("SIMData", JSONObject().put("SIMPayload",
++                JSONObject().put("two", it.simTwo).put("SIMNumber", it.simNumber))))
++        }
++        return row
++    }
++
++    /** A pin stays usable when its conversation falls below the account's recent list. */
++    fun includeChat(json: String, chat: CamChats.Chat, count: Int): String {
++        val list = try { JSONObject(json) } catch (_: Exception) { JSONObject() }
++        val old = list.optJSONArray("conversations") ?: JSONArray()
++        for (i in 0 until minOf(old.length(), count)) {
++            val row = old.optJSONObject(i) ?: continue
++            val id = row.optString("conversationID").ifEmpty {
++                row.optJSONObject("someKindOfGroupID")?.optString("conversationID").orEmpty()
++            }
++            if (row.optString("navKind") != "ENTER" && id == chat.convoId) return json
++        }
++        val rows = JSONArray().put(nativeRow(chat))
++        for (i in 0 until minOf(old.length(), count - 1)) old.optJSONObject(i)?.let { rows.put(it) }
++        return list.put("conversations", rows).toString()
++    }
++}
++
++/** The watch can browse this list; all conversation actions go to a real account. */
++internal object WatchFavoritesService : MessagingService {
++    override val id = WatchFavorites.SERVICE_ID
++    override val displayName = "Favorites"
++    private const val NO_CHAT = "{\"error\":\"Open a pinned conversation first\"}"
++
++    override fun isLoggedIn(): Boolean = Mirror.appContext?.let {
++        WatchFavorites.hasAvailable(it, ServiceRegistry.loggedIn(it))
++    } == true
++    override fun accountLabel() = ""
++    override fun connectIfPossible() = isLoggedIn()
++    override fun disconnect() = Unit
++    override fun logout(context: Context) = Unit
++    override fun startLogin(activity: Activity) = Unit
++    override fun listConversations(count: Int) = Mirror.appContext?.let { WatchFavorites.listJson(it, count) }
++        ?: "{\"conversations\":[]}"
++    override fun fetchMessages(conversationId: String, count: Long, cursor: String) = NO_CHAT
++    override fun sendMessage(conversationId: String, text: String, replyToken: String) = NO_CHAT
++    override fun replyTokenFor(conversationId: String) = ""
++    override fun downloadImage(mediaId: String, decryptionKeyB64: String,
++        maxW: Int, maxH: Int, maxBytes: Int, quality: Int) = NO_CHAT
++    override fun processInlineImage(mediaDataB64: String, maxW: Int, maxH: Int, maxBytes: Int, quality: Int) = NO_CHAT
++}
+diff --git a/app/src/main/java/com/dano/mirrormsg/RecentChatPicker.kt b/app/src/main/java/com/dano/mirrormsg/RecentChatPicker.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/dano/mirrormsg/RecentChatPicker.kt
+@@ -0,0 +1,87 @@
++package com.dano.mirrormsg
++
++import android.app.Activity
++import android.app.AlertDialog
++import android.text.InputType
++import android.widget.ArrayAdapter
++import android.widget.EditText
++import android.widget.ListView
++import androidx.core.widget.doAfterTextChanged
++import kotlin.concurrent.thread
++
++internal class RecentChatPicker(private val host: Activity, private val ui: HomeViews) {
++    private val pad = ui.dp(20)
++
++    private fun appName(svc: MessagingService) =
++        if (svc is BeeperServiceBase) "${svc.displayName} · Beeper" else svc.displayName
++
++    fun appName(id: String) = ServiceRegistry.byId(host, id)?.let { appName(it) } ?: id
++    // Queries can hit a provider or the network. Cancel closes the loading dialog
++    // and discards the result, even when the adapter is still finishing a request.
++    private fun <T> load(message: String, query: () -> List<T>, show: (List<T>) -> Unit) {
++        val wait = AlertDialog.Builder(host).setMessage(message).setNegativeButton("Cancel", null).show()
++        thread(name = "recent-chat-picker") {
++            val rows = try { query() } catch (_: Exception) { emptyList() }
++            host.runOnUiThread {
++                if (!host.isDestroyed && !host.isFinishing && wait.isShowing) {
++                    wait.dismiss()
++                    show(rows)
++                }
++            }
++        }
++    }
++
++    fun pick(
++        exclude: (CamChats.Chat) -> Boolean,
++        emptyMessage: String,
++        detail: String? = null,
++        picked: (CamChats.Chat) -> Unit,
++    ) {
++        val app = host.applicationContext
++        load("Loading apps…", { ServiceRegistry.loggedIn(app) }) { services ->
++            val dialog = AlertDialog.Builder(host).setTitle("Choose an app").setNegativeButton("Cancel", null)
++            if (services.isEmpty()) dialog.setMessage("Connect a messaging app in MirrorMsg first.")
++            else dialog.setItems(services.map { appName(it) }.toTypedArray()) { _, which ->
++                val service = services[which]
++                load("Loading recent chats…", { CamChats.chatsOf(service).filterNot(exclude) }) { chats ->
++                    showChats(appName(service), chats, emptyMessage, detail, picked)
++                }
++            }
++            dialog.show()
++        }
++    }
++
++    private fun showChats(app: String, chats: List<CamChats.Chat>, emptyMessage: String,
++                          detail: String?, picked: (CamChats.Chat) -> Unit) {
++        val builder = AlertDialog.Builder(host).setTitle(app).setNegativeButton("Cancel", null)
++        if (chats.isEmpty()) {
++            builder.setMessage(emptyMessage).show()
++            return
++        }
++        val body = ui.column().apply { setPadding(pad, ui.dp(8), pad, 0) }
++        val search = EditText(host).apply {
++            hint = "Search recent chats"
++            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
++            isSingleLine = true
++        }
++        body.addView(search)
++        if (detail != null) body.addView(ui.label(detail, 13, ui.muted))
++        val empty = ui.label("No matching chats.", 14, ui.muted)
++        body.addView(empty)
++        val list = ListView(host)
++        body.addView(list)
++        list.emptyView = empty
++        var visible = chats
++        fun filter(query: String) {
++            visible = chats.filter { People.score(it.name, "", query) > 0 }
++            list.adapter = ArrayAdapter(host, android.R.layout.simple_list_item_1, visible.map { it.name })
++        }
++        filter("")
++        search.doAfterTextChanged { filter(it.toString()) }
++        val dialog = builder.setView(body).show()
++        list.setOnItemClickListener { _, _, position, _ ->
++            dialog.dismiss()
++            picked(visible[position])
++        }
++    }
++}
