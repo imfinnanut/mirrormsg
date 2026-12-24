@@ -26,6 +26,7 @@ jobs:
           sparse-checkout: |
             .github/mirrormsg-v151-notification-history.patch
             .github/mirrormsg-v151-watch-favorites.patch
+            .github/mirrormsg-v151-favorites-reorder.patch
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Apply the notification history patch
@@ -38,11 +39,16 @@ jobs:
           git apply --check -- fork-patch/.github/mirrormsg-v151-watch-favorites.patch
           git apply -- fork-patch/.github/mirrormsg-v151-watch-favorites.patch
           git diff --check
+      - name: Apply the manual Favorites reorder patch
+        run: |
+          git apply --check -- fork-patch/.github/mirrormsg-v151-favorites-reorder.patch
+          git apply -- fork-patch/.github/mirrormsg-v151-favorites-reorder.patch
+          git diff --check
       - name: Set the in-place upgrade version and verify the Android source
         shell: bash
         run: |
-          sed -i 's/^        versionCode = 29$/        versionCode = 31/' app/build.gradle.kts
-          grep -Fx '        versionCode = 31' app/build.gradle.kts
+          sed -i 's/^        versionCode = 29$/        versionCode = 32/' app/build.gradle.kts
+          grep -Fx '        versionCode = 32' app/build.gradle.kts
           if git grep -in openbubbles -- app/src/main; then
             echo 'Unexpected OpenBubbles integration in the Android source' >&2
             exit 1
@@ -105,12 +111,12 @@ jobs:
           printf '%s' "$MM_KEYSTORE" | base64 --decode > "$keystore"
           build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           "$build_tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias mirrormsg \
-            --ks-pass env:MM_SIGNING_PASSWORD --out MirrorMsg-1.5.1-watch-favorites-v31.apk \
+            --ks-pass env:MM_SIGNING_PASSWORD --out MirrorMsg-1.5.1-watch-favorites-v32.apk \
             unsigned/app-release-unsigned.apk
       - name: Verify the APK and its signing certificate
         shell: bash
         run: |
-          apk=MirrorMsg-1.5.1-watch-favorites-v31.apk
+          apk=MirrorMsg-1.5.1-watch-favorites-v32.apk
           build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           verification=$("$build_tools/apksigner" verify --verbose --print-certs "$apk")
           printf '%s\n' "$verification"
@@ -122,12 +128,12 @@ jobs:
           fi
           badging=$("$build_tools/aapt" dump badging "$apk")
           printf '%s\n' "$badging" | sed -n '/^package:/p; /^native-code:/p'
-          grep -Fq "package: name='com.dano.mirrormsg' versionCode='31' " <<< "$badging"
+          grep -Fq "package: name='com.dano.mirrormsg' versionCode='32' " <<< "$badging"
           unzip -Z1 "$apk" | grep -x 'lib/arm64-v8a/libgojni.so'
           sha256sum "$apk"
       - name: Upload the signed APK
         uses: actions/upload-artifact@v7
         with:
-          path: MirrorMsg-1.5.1-watch-favorites-v31.apk
+          path: MirrorMsg-1.5.1-watch-favorites-v32.apk
           archive: false
           if-no-files-found: error
